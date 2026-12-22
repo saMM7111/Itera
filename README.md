@@ -1,1 +1,15 @@
 # Itera
+
+Itera helps sprint reviewers turn a Jira backlog into a feasible plan and inspect proposed assignment changes before approving them.
+
+## Run the fixture
+
+Install Python 3.13 and [uv](https://docs.astral.sh/uv/getting-started/installation/) `0.9.17`. The fixture uses synthetic data and requires no Jira or model credentials.
+
+```sh
+uv sync --locked
+uv run --locked python -m itera
+uv run --locked python -m pytest
+```
+
+The command prints a stable sprint snapshot with six team members and 30 tickets. The sample includes a blocked release, a missing estimate, an unavailable team member, and an overloaded assignee. Fixture and future Jira data use the same snapshot schema.
