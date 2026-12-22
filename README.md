@@ -19,3 +19,34 @@ The command prints a stable sprint snapshot with six team members and 30 tickets
 The dependency report orders eligible tickets after their prerequisites and exposes unresolved tickets, missing blockers, and a cycle path when present. Add `--snapshot path/to/snapshot.json` to inspect a saved snapshot.
 
 The greedy baseline proposes new backlog assignments in dependency and priority order. It reserves points and work-in-progress slots for existing sprint commitments and explains each deferral. An unknown estimate on a committed ticket stops new allocations until the estimate is supplied.
+
+## Read a Jira test sprint
+
+The Jira command reads the active sprint on the configured Scrum board and the project's unscheduled backlog. It uses Atlassian MCP v2 and needs API token authentication enabled by the Jira organization. Supply `JIRA_EMAIL` and the secret `JIRA_API_TOKEN` through your local process environment. Use the `read:jira:agent-interface` and `search:jira:agent-interface` scopes with access to the test project. See [Atlassian's API token setup](https://support.atlassian.com/atlassian-ai-gateway/docs/configure-authentication-via-api-token/) and [tool scope list](https://support.atlassian.com/atlassian-ai-gateway/docs/supported-tools/).
+
+Save the scope JSON in the ignored `.tooling/` directory. Replace the example site, project, board, and team details with your test values.
+
+```json
+{
+  "site": "example.atlassian.net",
+  "project_key": "ITER",
+  "board_id": 1,
+  "budget_points": 20,
+  "members": [{
+    "account_id": "test-account-id",
+    "name": "Test Engineer",
+    "skills": ["api"],
+    "capacity_points": 8,
+    "wip_limit": 2
+  }]
+}
+```
+
+Set `estimate_field_id` and `estimate_field_name` together to map the site's Jira story-point field. Missing estimates stay unknown. The import recognizes Jira's standard `Blocks` links and retains only the inward blocker. Dependencies on issues absent from the snapshot stay unresolved.
+
+```sh
+uv run --locked python -m itera jira --jira-scope .tooling/jira-scope.json > .tooling/jira-snapshot.json
+uv run --locked python -m itera dependencies --snapshot .tooling/jira-snapshot.json
+```
+
+`JIRA_EMAIL` and `JIRA_API_TOKEN` are required for each live capture and have no defaults. Keep credentials in your local secret store and inject them into the capture process. Keep exported Jira snapshots out of Git.
