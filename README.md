@@ -11,6 +11,7 @@ uv sync --locked
 uv run --locked python -m itera
 uv run --locked python -m itera dependencies
 uv run --locked python -m itera plan
+uv run --locked python -m itera plan --strategy weighted
 uv run --locked python -m pytest
 ```
 
@@ -19,6 +20,8 @@ The command prints a stable sprint snapshot with six team members and 30 tickets
 The dependency report orders eligible tickets after their prerequisites and exposes unresolved tickets, missing blockers, and a cycle path when present. Add `--snapshot path/to/snapshot.json` to inspect a saved snapshot.
 
 The greedy baseline proposes new backlog assignments in dependency and priority order. It reserves points and work-in-progress slots for existing sprint commitments and explains each deferral. An unknown estimate on a committed ticket stops new allocations until the estimate is supplied.
+
+The weighted strategy uses the same eligibility rules. It gives up to four points for preferred skills, three for component ownership, two for keeping the current assignee, and up to one for the share of capacity left after assignment. Account ID breaks equal scores. Each recommendation includes the score and an alternative when the team has one.
 
 ## Read a Jira test sprint
 

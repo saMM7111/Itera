@@ -1,13 +1,16 @@
 from collections import Counter, defaultdict
 from decimal import Decimal
 
+import pytest
+
 from itera.fixtures import demo_snapshot
-from itera.planner import DeferredIssue, plan_greedy
+from itera.planner import DeferredIssue, RankedAssignment, plan_greedy, plan_weighted
 
 
-def test_fixture_plan_is_repeatable_and_respects_assignment_constraints():
+@pytest.mark.parametrize("plan_sprint", [plan_greedy, plan_weighted])
+def test_fixture_plan_is_repeatable_and_respects_assignment_constraints(plan_sprint):
     snapshot = demo_snapshot()
-    plan = plan_greedy(snapshot)
+    plan = plan_sprint(snapshot)
     members = {member.account_id: member for member in snapshot.members}
     issues = {issue.key: issue for issue in snapshot.issues}
     points = defaultdict(Decimal)
@@ -18,7 +21,7 @@ def test_fixture_plan_is_repeatable_and_respects_assignment_constraints():
             points[issue.assignee_id] += issue.points
             slots[issue.assignee_id] += 1
 
-    assert plan == plan_greedy(snapshot)
+    assert plan == plan_sprint(snapshot)
     assert plan.assignments
     assert plan.known_committed_points + plan.proposed_points <= snapshot.budget_points
     for assignment in plan.assignments:
@@ -77,3 +80,65 @@ def test_zero_capacity_member_cannot_receive_a_zero_point_ticket():
 
     assert plan.assignments == ()
     assert plan.deferred == (DeferredIssue(backlog.key, "no_eligible_member"),)
+
+
+def test_weighted_preferred_skill_can_outweigh_component_ownership():
+    snapshot = demo_snapshot()
+    issue = snapshot.issues[8]
+    snapshot = snapshot.model_copy(update={"issues": (issue,), "members": snapshot.members[:2]})
+
+    baseline = plan_greedy(snapshot).assignments[0]
+    result = plan_weighted(snapshot).assignments[0]
+
+    assert baseline.proposed_assignee_id == "asha"
+    assert isinstance(result, RankedAssignment)
+    assert result.proposed_assignee_id == "dev"
+    assert result.ranking.matched_preferred_skills == ("data",)
+    assert result.alternative.account_id == "asha"
+    assert result.alternative.reason == "lower_score"
+    assert result.alternative.ranking.owns_component
+
+
+def test_weighted_surfaces_an_ineligible_alternative_even_if_it_would_score_highly():
+    snapshot = demo_snapshot()
+    current = snapshot.members[0].model_copy(update={"available": False})
+    issue = snapshot.issues[8].model_copy(update={"assignee_id": current.account_id})
+    snapshot = snapshot.model_copy(update={"issues": (issue,), "members": (current, snapshot.members[1])})
+
+    result = plan_weighted(snapshot).assignments[0]
+
+    assert isinstance(result, RankedAssignment)
+    assert result.proposed_assignee_id == "dev"
+    assert result.alternative.account_id == "asha"
+    assert result.alternative.reason == "unavailable"
+    assert result.alternative.ranking is None
+
+
+def test_weighted_preserves_a_current_assignee_when_both_members_have_capacity():
+    snapshot = demo_snapshot()
+    asha, dev = snapshot.members[:2]
+    issue = snapshot.issues[8].model_copy(update={
+        "assignee_id": dev.account_id, "component": None, "preferred_skills": (),
+    })
+    snapshot = snapshot.model_copy(update={"issues": (issue,), "members": (asha, dev)})
+
+    result = plan_weighted(snapshot).assignments[0]
+
+    assert isinstance(result, RankedAssignment)
+    assert result.proposed_assignee_id == dev.account_id
+    assert result.ranking.retains_assignee
+    assert result.alternative.reason == "lower_score"
+
+
+def test_weighted_ties_break_by_account_id_independent_of_team_order():
+    snapshot = demo_snapshot()
+    asha, dev = snapshot.members[:2]
+    dev = dev.model_copy(update={"capacity_points": asha.capacity_points})
+    issue = snapshot.issues[8].model_copy(update={"component": None, "preferred_skills": ()})
+    snapshot = snapshot.model_copy(update={"issues": (issue,), "members": (dev, asha)})
+
+    result = plan_weighted(snapshot).assignments[0]
+
+    assert isinstance(result, RankedAssignment)
+    assert result.proposed_assignee_id == "asha"
+    assert result.alternative.reason == "account_id_tie_break"

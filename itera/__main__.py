@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from .dependencies import order_dependencies
 from .fixtures import demo_snapshot
 from .jira import JiraReadError, JiraScope, capture_jira
-from .planner import plan_greedy
+from .planner import plan_greedy, plan_weighted
 from .snapshot import Snapshot
 
 
@@ -19,7 +19,10 @@ def main() -> None:
     parser.add_argument("command", choices=("snapshot", "dependencies", "plan", "jira"), nargs="?", default="snapshot")
     parser.add_argument("--snapshot", type=Path, help="Use a saved sprint snapshot JSON file.")
     parser.add_argument("--jira-scope", type=Path, help="Read Jira using a local scope JSON file.")
+    parser.add_argument("--strategy", choices=("greedy", "weighted"), help="Select a ranking strategy for plan.")
     args = parser.parse_args()
+    if args.strategy is not None and args.command != "plan":
+        parser.error("--strategy requires the plan command")
     if args.command == "jira":
         if args.jira_scope is None or args.snapshot is not None:
             parser.error("jira requires --jira-scope and reads directly from Jira")
@@ -48,7 +51,8 @@ def main() -> None:
     if args.command == "dependencies":
         print(json.dumps(asdict(order_dependencies(snapshot)), indent=2))
     elif args.command == "plan":
-        print(json.dumps(asdict(plan_greedy(snapshot)), default=str, indent=2))
+        plan = plan_weighted(snapshot) if args.strategy == "weighted" else plan_greedy(snapshot)
+        print(json.dumps(asdict(plan), default=str, indent=2))
     else:
         print(snapshot.model_dump_json(indent=2))
 

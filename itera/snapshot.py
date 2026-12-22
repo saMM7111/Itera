@@ -35,6 +35,7 @@ class Issue(SnapshotRecord):
     state: Literal["backlog", "todo", "in_progress", "done"] = "backlog"
     component: Label | None = None
     required_skills: tuple[Label, ...] = ()
+    preferred_skills: tuple[Label, ...] = ()
     blockers: tuple[IssueKey, ...] = ()
     assignee_id: Label | None = None
 

@@ -55,6 +55,7 @@ def demo_snapshot() -> Snapshot:
         ("Index old report records", "data", 3),
     )
     blockers = {3: ("ITER-4",), 7: ("ITER-6",), 28: ("ITER-19",)}
+    preferred_skills = {9: ("data",), 11: ("api",), 18: ("qa",)}
     issues = tuple(
         Issue(
             key=f"ITER-{number}",
@@ -65,6 +66,7 @@ def demo_snapshot() -> Snapshot:
             state="in_progress" if number in (1, 2) else "backlog",
             component=component,
             required_skills=(component,),
+            preferred_skills=preferred_skills.get(number, ()),
             blockers=blockers.get(number, ()),
             assignee_id="asha" if number in (1, 2) else None,
         )
