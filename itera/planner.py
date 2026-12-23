@@ -61,7 +61,7 @@ class SprintPlan:
     proposed_points: Decimal
 
 
-def _exclusion(member: Member, required_skills: set[str], points_after: Decimal, slots_used: int) -> Exclusion | None:
+def member_exclusion(member: Member, required_skills: set[str], points_after: Decimal, slots_used: int) -> Exclusion | None:
     if not member.available:
         return "unavailable"
     if member.capacity_points == 0 or points_after > member.capacity_points:
@@ -73,7 +73,7 @@ def _exclusion(member: Member, required_skills: set[str], points_after: Decimal,
     return None
 
 
-def _score(issue: Issue, member: Member, points_after: Decimal) -> CandidateScore:
+def score_candidate(issue: Issue, member: Member, points_after: Decimal) -> CandidateScore:
     preferred = set(issue.preferred_skills)
     matches = tuple(sorted(preferred.intersection(member.skills)))
     owns_component = issue.component in member.owned_components
@@ -92,7 +92,7 @@ def _ranked_assignment(
     points_by_member: dict[str | None, Decimal],
 ) -> RankedAssignment:
     rankings = sorted(
-        (_score(issue, member, points_by_member[member.account_id] + points) for member in eligible),
+        (score_candidate(issue, member, points_by_member[member.account_id] + points) for member in eligible),
         key=lambda candidate: (-candidate.score, candidate.account_id),
     )
     winner = rankings[0]
@@ -160,7 +160,7 @@ def _plan(snapshot: Snapshot, *, weighted: bool) -> SprintPlan:
         excluded: dict[str, Exclusion] = {}
         for member in snapshot.members:
             account_id = member.account_id
-            reason = _exclusion(
+            reason = member_exclusion(
                 member, required_skills, points_by_member[account_id] + issue.points, slots_by_member[account_id]
             )
             if reason is None:

@@ -12,6 +12,7 @@ uv run --locked python -m itera
 uv run --locked python -m itera dependencies
 uv run --locked python -m itera plan
 uv run --locked python -m itera plan --strategy weighted
+uv run --locked python -m itera plan --strategy rebalanced
 uv run --locked python -m pytest
 ```
 
@@ -22,6 +23,8 @@ The dependency report orders eligible tickets after their prerequisites and expo
 The greedy baseline proposes new backlog assignments in dependency and priority order. It reserves points and work-in-progress slots for existing sprint commitments and explains each deferral. An unknown estimate on a committed ticket stops new allocations until the estimate is supplied.
 
 The weighted strategy uses the same eligibility rules. It gives up to four points for preferred skills, three for component ownership, two for keeping the current assignee, and up to one for the share of capacity left after assignment. Account ID breaks equal scores. Each recommendation includes the score and an alternative when the team has one.
+
+The rebalanced strategy first finds the fewest owner changes needed to fit committed work within capacity and WIP limits. Filling an unassigned ticket counts as one change. It then runs the weighted planner against the revised workload and returns the exact changes for review. An already feasible sprint keeps its current owners. Missing estimates, blocked commitments, and infeasible allocations are reported for review. A search that exceeds 100 committed issues or 50,000 states reports `search_limit` with no proposed changes.
 
 ## Read a Jira test sprint
 
