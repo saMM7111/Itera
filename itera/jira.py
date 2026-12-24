@@ -46,6 +46,10 @@ class JiraIssueLink(BaseModel):
     inward_key: IssueKey | None = Field(default=None, validation_alias=AliasPath("inwardIssue", "key"))
 
 
+class JiraComponent(BaseModel):
+    name: Label
+
+
 class JiraIssueFields(BaseModel):
     summary: Label
     updated: AwareDatetime
@@ -54,6 +58,7 @@ class JiraIssueFields(BaseModel):
     )
     owner: Label | None = Field(default=None, validation_alias=AliasPath("assignee", "accountId"))
     priority: str = Field(default="Medium", validation_alias=AliasPath("priority", "name"))
+    components: tuple[JiraComponent, ...] = ()
     issuelinks: tuple[JiraIssueLink, ...]
     custom_fields: dict[str, object] = Field(default_factory=dict, alias="customFields")
 
@@ -90,7 +95,7 @@ def _response_data(result: CallToolResult) -> dict:
 
 
 async def _search_issues(scope: JiraScope, call: JiraReader, jql: str) -> tuple[JiraIssueRecord, ...]:
-    fields = ["summary", "status", "assignee", "updated", "priority", "issuelinks"]
+    fields = ["summary", "status", "assignee", "updated", "priority", "issuelinks", "components"]
     if scope.estimate_field_id is not None:
         fields.append(scope.estimate_field_id)
     args: dict[str, object] = {"cloudId": scope.site, "jql": jql, "maxResults": 100, "fields": fields, "view": "full"}
@@ -129,6 +134,7 @@ def _normalize_issue(record: JiraIssueRecord, scope: JiraScope, in_sprint: bool)
         points=estimate,
         priority=priority.get(fields.priority.casefold(), "normal"),
         state=state,
+        component=fields.components[0].name if len(fields.components) == 1 else None,
         assignee_id=fields.owner,
         blockers=tuple(sorted({
             link.inward_key for link in fields.issuelinks

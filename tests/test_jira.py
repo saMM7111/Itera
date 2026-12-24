@@ -77,10 +77,12 @@ def test_capture_reads_mcp_pages_and_maps_jira_data(monkeypatch):
             else:
                 assert name == "searchJiraIssuesUsingJql"
                 assert "customfield_10020" in args["fields"]
+                assert "components" in args["fields"]
                 if "sprint = 2" in args["jql"] and "nextPageToken" not in args:
-                    page = search_page(jira_issue("ITER-1", customFields={"Story points": 1.25}), cursor="next")
+                    page = search_page(jira_issue("ITER-1", customFields={"Story points": 1.25},
+                                                  components=[{"name": "API"}]), cursor="next")
                 elif args.get("nextPageToken") == "next":
-                    page = search_page(jira_issue("ITER-2"))
+                    page = search_page(jira_issue("ITER-2", components=[{"name": "API"}, {"name": "Web"}]))
                 else:
                     page = search_page(jira_issue("ITER-3", issuelinks=[
                         {"type": {"name": "Blocks"}, "inwardIssue": {"key": "OTHER-4"}},
@@ -99,8 +101,10 @@ def test_capture_reads_mcp_pages_and_maps_jira_data(monkeypatch):
     assert len(calls) == 4
     first, second, backlog = snapshot.issues
     assert first.points == Decimal("1.25")
+    assert first.component == "API"
     assert first.state == "todo"
     assert second.points is None
+    assert second.component is None
     assert backlog.state == "backlog"
     assert backlog.blockers == ("OTHER-4",)
 

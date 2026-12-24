@@ -26,6 +26,18 @@ The weighted strategy uses the same eligibility rules. It gives up to four point
 
 The rebalanced strategy first finds the fewest owner changes needed to fit committed work within capacity and WIP limits. Filling an unassigned ticket counts as one change. It then runs the weighted planner against the revised workload and returns the exact changes for review. An already feasible sprint keeps its current owners. Missing estimates, blocked commitments, and infeasible allocations are reported for review. A search that exceeds 100 committed issues or 50,000 states reports `search_limit` with no proposed changes.
 
+## Inspect a sprint
+
+```sh
+uv run --locked python -m itera triage
+uv run --locked python -m itera risk
+uv run --locked python -m itera standup --snapshot current.json --previous previous.json
+```
+
+Triage reports open blockers and missing backlog fields. Risk reports dependency cycles, unavailable assignees, excess points, and WIP limits. Standup compares two snapshots of the same sprint and reports when comparable history is missing. Evidence includes Jira issue keys.
+
+Start Ollama and run `ollama pull qwen3:4b` before using `--ollama`. The CLI sends up to 12 evidence records to `127.0.0.1:11434` and allows up to 120 seconds. Triage can suggest a known component from the summary when a ticket has no single planning component. Suggestions are labelled `inferred_component`. The CLI retains deterministic findings when Ollama is unavailable or returns invalid evidence references. The model receives no credentials or write capabilities.
+
 ## Read a Jira test sprint
 
 The Jira command reads the active sprint on the configured Scrum board and the project's unscheduled backlog. It uses Atlassian MCP v2 and needs API token authentication enabled by the Jira organization. Supply `JIRA_EMAIL` and the secret `JIRA_API_TOKEN` through your local process environment. Use the `read:jira:agent-interface` and `search:jira:agent-interface` scopes with access to the test project. See [Atlassian's API token setup](https://support.atlassian.com/atlassian-ai-gateway/docs/configure-authentication-via-api-token/) and [tool scope list](https://support.atlassian.com/atlassian-ai-gateway/docs/supported-tools/).
