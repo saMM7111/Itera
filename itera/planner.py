@@ -61,6 +61,14 @@ class SprintPlan:
     proposed_points: Decimal
 
 
+@dataclass(frozen=True)
+class AssigneeRanking:
+    issue_key: str
+    candidates: tuple[CandidateScore, ...] = ()
+    excluded: tuple[RejectedAlternative, ...] = ()
+    reason: Literal["completed_issue", "missing_estimate", "unknown_committed_estimates"] | None = None
+
+
 def member_exclusion(member: Member, required_skills: set[str], points_after: Decimal, slots_used: int) -> Exclusion | None:
     if not member.available:
         return "unavailable"
@@ -84,6 +92,18 @@ def score_candidate(issue: Issue, member: Member, points_after: Decimal) -> Cand
     return CandidateScore(member.account_id, matches, owns_component, retains_assignee, capacity, score)
 
 
+def _rank_eligible(
+    issue: Issue,
+    points: Decimal,
+    eligible: list[Member],
+    points_by_member: dict[str | None, Decimal],
+) -> list[CandidateScore]:
+    return sorted(
+        (score_candidate(issue, member, points_by_member[member.account_id] + points) for member in eligible),
+        key=lambda candidate: (-candidate.score, candidate.account_id),
+    )
+
+
 def _ranked_assignment(
     issue: Issue,
     points: Decimal,
@@ -91,10 +111,7 @@ def _ranked_assignment(
     excluded: dict[str, Exclusion],
     points_by_member: dict[str | None, Decimal],
 ) -> RankedAssignment:
-    rankings = sorted(
-        (score_candidate(issue, member, points_by_member[member.account_id] + points) for member in eligible),
-        key=lambda candidate: (-candidate.score, candidate.account_id),
-    )
+    rankings = _rank_eligible(issue, points, eligible, points_by_member)
     winner = rankings[0]
     alternative = None
     if len(rankings) > 1:
@@ -105,6 +122,59 @@ def _ranked_assignment(
         account_id = min(excluded)
         alternative = RejectedAlternative(account_id, excluded[account_id])
     return RankedAssignment(issue.key, issue.assignee_id, winner.account_id, points, winner, alternative)
+
+
+def _workload(committed: list[Issue]) -> tuple[defaultdict[str | None, Decimal], Counter[str | None]]:
+    points: defaultdict[str | None, Decimal] = defaultdict(Decimal)
+    for issue in committed:
+        if issue.points is not None:
+            points[issue.assignee_id] += issue.points
+    return points, Counter(issue.assignee_id for issue in committed)
+
+
+def _eligible_members(
+    issue: Issue,
+    points: Decimal,
+    members: tuple[Member, ...],
+    points_by_member: defaultdict[str | None, Decimal],
+    slots_by_member: Counter[str | None],
+) -> tuple[list[Member], dict[str, Exclusion]]:
+    required_skills = set(issue.required_skills)
+    eligible: list[Member] = []
+    excluded: dict[str, Exclusion] = {}
+    for member in members:
+        account_id = member.account_id
+        reason = member_exclusion(
+            member, required_skills, points_by_member[account_id] + points, slots_by_member[account_id]
+        )
+        if reason is None:
+            eligible.append(member)
+        else:
+            excluded[account_id] = reason
+    return eligible, excluded
+
+
+def rank_assignees(snapshot: Snapshot, issue_key: str) -> AssigneeRanking:
+    issue = next((item for item in snapshot.issues if item.key == issue_key), None)
+    if issue is None:
+        raise ValueError("The ticket is absent from the snapshot")
+    if issue.state == "done":
+        return AssigneeRanking(issue_key, reason="completed_issue")
+    if issue.points is None:
+        return AssigneeRanking(issue_key, reason="missing_estimate")
+
+    other_commitments = [
+        item for item in snapshot.issues if item.key != issue_key and item.state in {"todo", "in_progress"}
+    ]
+    if any(item.points is None for item in other_commitments):
+        return AssigneeRanking(issue_key, reason="unknown_committed_estimates")
+    points, slots = _workload(other_commitments)
+    eligible, excluded = _eligible_members(issue, issue.points, snapshot.members, points, slots)
+    return AssigneeRanking(
+        issue_key,
+        tuple(_rank_eligible(issue, issue.points, eligible, points)),
+        tuple(RejectedAlternative(account_id, reason) for account_id, reason in sorted(excluded.items())),
+    )
 
 
 def plan_greedy(snapshot: Snapshot) -> SprintPlan:
@@ -123,11 +193,7 @@ def _plan(snapshot: Snapshot, *, weighted: bool) -> SprintPlan:
     committed_points = sum(
         (issue.points for issue in committed if issue.points is not None), start=Decimal(0)
     )
-    points_by_member: defaultdict[str | None, Decimal] = defaultdict(Decimal)
-    slots_by_member = Counter(issue.assignee_id for issue in committed)
-    for issue in committed:
-        if issue.points is not None:
-            points_by_member[issue.assignee_id] += issue.points
+    points_by_member, slots_by_member = _workload(committed)
 
     dependencies = order_dependencies(snapshot)
     satisfied = {issue.key for issue in snapshot.issues if issue.state == "done"}
@@ -155,18 +221,7 @@ def _plan(snapshot: Snapshot, *, weighted: bool) -> SprintPlan:
             deferred.append(DeferredIssue(key, "sprint_budget"))
             continue
 
-        required_skills = set(issue.required_skills)
-        eligible: list[Member] = []
-        excluded: dict[str, Exclusion] = {}
-        for member in snapshot.members:
-            account_id = member.account_id
-            reason = member_exclusion(
-                member, required_skills, points_by_member[account_id] + issue.points, slots_by_member[account_id]
-            )
-            if reason is None:
-                eligible.append(member)
-            else:
-                excluded[account_id] = reason
+        eligible, excluded = _eligible_members(issue, issue.points, snapshot.members, points_by_member, slots_by_member)
         if not eligible:
             deferred.append(DeferredIssue(key, "no_eligible_member"))
             continue

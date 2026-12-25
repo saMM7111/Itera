@@ -41,9 +41,13 @@ The comparison includes both plans and the changed assumptions. `proposal_change
 uv run --locked python -m itera triage
 uv run --locked python -m itera risk
 uv run --locked python -m itera standup --snapshot current.json --previous previous.json
+uv run --locked python -m itera assignees --issue ITER-9
+uv run --locked python -m itera readiness
 ```
 
-Triage reports open blockers and missing backlog fields. Risk reports dependency cycles, unavailable assignees, excess points, and WIP limits. Standup compares two snapshots of the same sprint and reports when comparable history is missing. Evidence includes Jira issue keys.
+Triage lists the backlog by priority, then puts estimated, unblocked work first within each priority. Risk reports dependency cycles, unavailable assignees, excess points, and WIP limits. Standup compares two snapshots of the same sprint and reports when comparable history is missing. Evidence includes Jira issue keys.
+
+Assignee ranking shows the score or exclusion reason for each configured team member against the current committed workload. Sprint readiness identifies open blockers, missing estimates, unassigned commitments, and capacity or budget decisions. Both reports use the saved snapshot and make no Jira calls.
 
 Start Ollama and run `ollama pull qwen3:4b` before using `--ollama`. The CLI sends up to 12 evidence records to `127.0.0.1:11434` and allows up to 120 seconds. Triage can suggest a known component from the summary when a ticket has no single planning component. Suggestions are labelled `inferred_component`. The CLI retains deterministic findings when Ollama is unavailable or returns invalid evidence references. The model receives no credentials or write capabilities.
 

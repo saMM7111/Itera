@@ -10,6 +10,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 IssueKey = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")]
 Label = Annotated[str, Field(min_length=1, max_length=200)]
 Points = Annotated[Decimal, Field(ge=0, max_digits=7, decimal_places=2)]
+Priority = Literal["urgent", "high", "normal", "low"]
 
 
 class SnapshotRecord(BaseModel):
@@ -31,7 +32,7 @@ class Issue(SnapshotRecord):
     summary: Label
     updated_at: AwareDatetime
     points: Points | None
-    priority: Literal["urgent", "high", "normal", "low"] = "normal"
+    priority: Priority = "normal"
     state: Literal["backlog", "todo", "in_progress", "done"] = "backlog"
     component: Label | None = None
     required_skills: tuple[Label, ...] = ()

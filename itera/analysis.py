@@ -3,13 +3,14 @@
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from typing import Annotated, Literal
 
 import httpx
 from pydantic import Field, ValidationError
 
 from .dependencies import PRIORITY_ORDER, order_dependencies
-from .snapshot import IssueKey, Label, Snapshot, SnapshotRecord
+from .snapshot import IssueKey, Label, Priority, Snapshot, SnapshotRecord
 
 
 AnalysisMode = Literal["triage", "risk", "standup"]
@@ -20,7 +21,10 @@ ISSUE_REFERENCE = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-[1-9][0-9]*(?![\w-])", 
 
 
 class Evidence(SnapshotRecord):
-    kind: Literal["missing_estimate", "missing_component", "blocker", "cycle", "workload", "change", "newly_visible"]
+    kind: Literal[
+        "missing_estimate", "missing_component", "blocker", "cycle", "workload", "change", "newly_visible",
+        "unassigned_commitment", "budget",
+    ]
     issue_keys: Annotated[tuple[IssueKey, ...], Field(min_length=1)]
     detail: str
     summary: Label | None = None
@@ -42,12 +46,28 @@ class AnalysisInput(SnapshotRecord):
     component_choices: tuple[Label, ...] = ()
 
 
+class BacklogItem(SnapshotRecord):
+    issue_key: IssueKey
+    priority: Priority
+    ready: bool
+    open_blockers: tuple[IssueKey, ...]
+    missing_estimate: bool
+    missing_component: bool
+
+
 class AnalysisReport(SnapshotRecord):
     mode: AnalysisMode
     source: Literal["fixture", "jira"]
     status: Literal["deterministic", "model", "missing_history", "model_unavailable", "invalid_model_output"]
     evidence: tuple[Evidence, ...] = ()
     annotations: tuple[Annotation, ...] = ()
+    backlog: tuple[BacklogItem, ...] | None = None
+
+
+class ReadinessReport(SnapshotRecord):
+    source: Literal["fixture", "jira"]
+    status: Literal["ready", "needs_review"]
+    decisions: tuple[Evidence, ...]
 
 
 ModelCall = Callable[[AnalysisInput], Awaitable[str]]
@@ -67,17 +87,30 @@ def _open_blockers(snapshot: Snapshot, *, backlog_only: bool = False) -> tuple[E
     return tuple(results)
 
 
-def _triage(snapshot: Snapshot) -> tuple[Evidence, ...]:
+def _triage(snapshot: Snapshot) -> tuple[tuple[Evidence, ...], tuple[BacklogItem, ...]]:
     results = list(_open_blockers(snapshot, backlog_only=True))
-    for issue in sorted(snapshot.issues, key=lambda item: (PRIORITY_ORDER[item.priority], item.key)):
-        if issue.state != "backlog":
-            continue
-        if issue.points is None:
+    blockers: dict[str, list[str]] = {}
+    for result in results:
+        issue_key, blocker = result.issue_keys
+        blockers.setdefault(issue_key, []).append(blocker)
+    issues = {issue.key: issue for issue in snapshot.issues if issue.state == "backlog"}
+    rows = [
+        BacklogItem(
+            issue_key=issue.key, priority=issue.priority, ready=issue.key not in blockers and issue.points is not None,
+            open_blockers=tuple(blockers.get(issue.key, ())), missing_estimate=issue.points is None,
+            missing_component=issue.component is None,
+        )
+        for issue in issues.values()
+    ]
+    rows.sort(key=lambda item: (PRIORITY_ORDER[item.priority], not item.ready, item.issue_key))
+    for row in rows:
+        issue = issues[row.issue_key]
+        if row.missing_estimate:
             results.append(Evidence(kind="missing_estimate", issue_keys=(issue.key,), detail="Estimate is missing."))
-        if issue.component is None:
+        if row.missing_component:
             results.append(Evidence(kind="missing_component", issue_keys=(issue.key,),
                                     detail="No single planning component is set.", summary=issue.summary))
-    return tuple(results)
+    return tuple(results), tuple(rows)
 
 
 def _risks(snapshot: Snapshot) -> tuple[Evidence, ...]:
@@ -128,11 +161,36 @@ def _standup(snapshot: Snapshot, previous: Snapshot) -> tuple[Evidence, ...]:
     return tuple(results)
 
 
+def sprint_readiness(snapshot: Snapshot) -> ReadinessReport:
+    decisions = list(_risks(snapshot))
+    accounts = {member.account_id for member in snapshot.members}
+    open_issues = sorted((issue for issue in snapshot.issues if issue.state != "done"), key=lambda item: item.key)
+    committed_keys = []
+    known_points = Decimal(0)
+    for issue in open_issues:
+        if issue.points is None:
+            decisions.append(Evidence(kind="missing_estimate", issue_keys=(issue.key,), detail="Supply an estimate."))
+        if issue.state in {"todo", "in_progress"}:
+            committed_keys.append(issue.key)
+            if issue.points is not None:
+                known_points += issue.points
+            if issue.assignee_id not in accounts:
+                decisions.append(Evidence(kind="unassigned_commitment", issue_keys=(issue.key,),
+                                          detail="Assign this commitment to a configured team member."))
+    if known_points > snapshot.budget_points:
+        decisions.append(Evidence(kind="budget", issue_keys=tuple(committed_keys), detail=(
+            f"Review sprint scope or budget. {known_points} known points exceed the {snapshot.budget_points} point budget."
+        )))
+    return ReadinessReport(source=snapshot.source, status="needs_review" if decisions else "ready",
+                           decisions=tuple(decisions))
+
+
 async def analyze(
     snapshot: Snapshot, mode: AnalysisMode, *, previous: Snapshot | None = None, model: ModelCall | None = None,
 ) -> AnalysisReport:
+    backlog = None
     if mode == "triage":
-        evidence = _triage(snapshot)
+        evidence, backlog = _triage(snapshot)
     elif mode == "risk":
         evidence = _risks(snapshot)
     else:
@@ -142,7 +200,7 @@ async def analyze(
             return AnalysisReport(mode=mode, source=snapshot.source, status="missing_history")
         evidence = _standup(snapshot, previous)
 
-    report = AnalysisReport(mode=mode, source=snapshot.source, status="deterministic", evidence=evidence)
+    report = AnalysisReport(mode=mode, source=snapshot.source, status="deterministic", evidence=evidence, backlog=backlog)
     if model is None or not evidence:
         return report
 
