@@ -26,6 +26,15 @@ The weighted strategy uses the same eligibility rules. It gives up to four point
 
 The rebalanced strategy first finds the fewest owner changes needed to fit committed work within capacity and WIP limits. Filling an unassigned ticket counts as one change. It then runs the weighted planner against the revised workload and returns the exact changes for review. An already feasible sprint keeps its current owners. Missing estimates, blocked commitments, and infeasible allocations are reported for review. A search that exceeds 100 committed issues or 50,000 states reports `search_limit` with no proposed changes.
 
+Use `what-if` to compare proposals under a change to staffing, priority, or scope. Flags can be combined. Exclusions leave dependencies intact so removing a prerequisite still blocks its dependents.
+
+```sh
+uv run --locked python -m itera what-if --leave asha
+uv run --locked python -m itera what-if --urgent ITER-21 --cut ITER-15 --budget 28
+```
+
+The comparison includes both plans and the changed assumptions. `proposal_changes` compares proposed owners when both plans are feasible and is `null` otherwise. Simulations use a copy of the snapshot and make no Jira calls.
+
 ## Inspect a sprint
 
 ```sh
