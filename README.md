@@ -81,3 +81,58 @@ uv run --locked python -m itera dependencies --snapshot .tooling/jira-snapshot.j
 ```
 
 `JIRA_EMAIL` and `JIRA_API_TOKEN` are required for each live capture and have no defaults. Keep credentials in your local secret store and inject them into the capture process. Keep exported Jira snapshots out of Git.
+
+## Local review API
+
+Start the service from PowerShell. The generated bearer token stays in the current shell environment.
+
+```powershell
+$env:APP_ENV = 'local'
+$env:ITERA_REVIEW_TOKEN = uv run --locked python -c 'import secrets; print(secrets.token_urlsafe(32))'
+uv run --locked python -m itera.api
+```
+
+Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthetic sprint on loopback. Plans and scenarios are computed in memory. The API has no Jira write route or persistent review history.
+
+| Method and path | Input | Result |
+| --- | --- | --- |
+| `GET /api/snapshot` | None | Sprint snapshot with `source` |
+| `POST /api/plans` | `{"strategy":"weighted"}` | Plan using `greedy`, `weighted`, or `rebalanced` |
+| `POST /api/scenarios` | `{"unavailable":["asha"]}` | Baseline, simulated plan, and proposal changes |
+| `GET /api/assignees/ITER-9` | Issue key | Ranked candidates and exclusions |
+| `GET /api/readiness` | None | Decisions that need review |
+
+The startup, readiness, and liveness probes are `/health/startup`, `/health/ready`, and `/health/live`. `/metrics` exposes Prometheus data. These monitoring routes use no bearer token and are excluded from business HTTP metrics and routine access logs. Business requests emit JSON logs with a request ID and an OpenTelemetry trace ID. The local service has no remote trace exporter.
+
+### Runtime settings
+
+All settings are read at startup and require a restart to change. Non-sensitive values come from the process environment. Inject the bearer token from the local secret store when keeping it across sessions.
+
+| Variable | Type and allowed values | Default | Classification and consumer |
+| --- | --- | --- | --- |
+| `APP_ENV` | `local` | Required | Non-sensitive. Review API profile |
+| `SERVICE_NAME` | Lowercase service identifier | `itera` | Non-sensitive. Logs and traces |
+| `APP_HOST` | `127.0.0.1` or `::1` | `127.0.0.1` | Non-sensitive. Uvicorn listener |
+| `APP_PORT` | Integer from 1 to 65535 | `8000` | Non-sensitive. Uvicorn listener |
+| `ITERA_REVIEW_TOKEN` | 32 to 128 URL-safe characters | Required | Secret. Reviewer authentication |
+| `ITERA_BUILD_VERSION` | Release identifier up to 40 characters | `dev` | Non-sensitive. Build metric and trace resource |
+| `ITERA_BUILD_COMMIT` | 7 to 40 lowercase hexadecimal characters or `unknown` | `unknown` | Non-sensitive. Build metric |
+
+### Metrics inventory
+
+Itera maintainers own these local metrics. The HTTP middleware records method, code-defined route template or `unmatched`, and status code. Unsupported HTTP method names use `OTHER`. Application labels use the listed fixed operations and outcomes. Dashboards, recording rules, alert thresholds, and retention will be configured with deployment.
+
+| Metric | Type and unit | Labels and purpose |
+| --- | --- | --- |
+| `application_build_info` | Gauge fixed at 1 | `version`, `commit`. Build identity |
+| `http_server_requests_total` | Counter of requests | `method`, `route`, `status_code`. Volume and failures |
+| `http_server_request_duration_seconds` | Histogram in seconds | `method`, `route`, `status_code`. Request latency |
+| `http_server_requests_in_flight` | Gauge of requests | None. Current request count |
+| `application_operations_total` | Counter of operations | `operation`, `outcome`. Review work outcomes |
+| `application_operation_duration_seconds` | Histogram in seconds | `operation`, `outcome`. Review work latency |
+| `application_operations_in_flight` | Gauge of operations | `operation`. Review work in progress |
+| `application_dependency_requests_total` | Counter of calls | `dependency`, `operation`, `outcome`. No samples in the fixture API |
+| `application_dependency_request_duration_seconds` | Histogram in seconds | `dependency`, `operation`, `outcome`. No samples in the fixture API |
+| `application_draining` | Gauge 0 or 1 | None. Uvicorn drain state |
+
+Operations are `plan`, `scenario`, `readiness`, and `rank_assignees`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.

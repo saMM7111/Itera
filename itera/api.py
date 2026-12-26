@@ -1,0 +1,192 @@
+"""Local HTTP entry point for reviewing a synthetic sprint."""
+
+import json
+import logging
+import sys
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from secrets import compare_digest
+from socket import socket
+from types import FrameType
+from typing import Annotated, Literal
+
+import uvicorn
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+from .analysis import sprint_readiness
+from .config import AppConfig, ConfigError
+from .fixtures import demo_snapshot
+from .planner import plan_greedy, plan_weighted, rank_assignees
+from .rebalance import plan_rebalanced
+from .scenarios import Scenario, compare_scenario
+from .snapshot import Snapshot, SnapshotRecord
+from .telemetry import Metrics, ObserveRequests, configure_logging
+
+
+LOGGER = logging.getLogger("itera.api")
+PLANNERS = {"greedy": plan_greedy, "weighted": plan_weighted, "rebalanced": plan_rebalanced}
+DRAIN_TIMEOUT_SECONDS = 10
+
+
+class PlanRequest(SnapshotRecord):
+    strategy: Literal["greedy", "weighted", "rebalanced"] = "weighted"
+
+
+@dataclass
+class ReviewState:
+    snapshot: Snapshot | None = None
+    draining: bool = False
+
+
+def _json_result(value: object) -> JSONResponse:
+    return JSONResponse(jsonable_encoder(value, custom_encoder={Decimal: str}))
+
+
+def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider | None = None) -> FastAPI:
+    config = AppConfig.load() if config is None else config
+    state = ReviewState()
+    metrics = Metrics(config)
+    provider = tracer_provider or TracerProvider(
+        sampler=ALWAYS_ON, resource=Resource({"service.name": config.service, "service.version": config.build_version}),
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        state.draining = False
+        metrics.draining.set(0)
+        state.snapshot = demo_snapshot()
+        LOGGER.info("Fixture available for review", extra={"event": "startup_completed"})
+        try:
+            yield
+        finally:
+            state.draining = True
+            metrics.draining.set(1)
+            state.snapshot = None
+            provider.shutdown()
+            LOGGER.info("Review service stopped", extra={"event": "shutdown_completed"})
+
+    app = FastAPI(title="Itera", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.review = state
+    app.state.metrics = metrics
+    app.add_middleware(ObserveRequests, metrics=metrics, tracer=provider.get_tracer(__name__))
+    bearer = HTTPBearer(auto_error=False)
+    expected_token = config.review_token.get_secret_value().encode("ascii")
+
+    def require_reviewer(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> Snapshot:
+        if credentials is None or not compare_digest(credentials.credentials.encode(), expected_token):
+            raise HTTPException(401, "Reviewer authentication required", headers={"WWW-Authenticate": "Bearer"})
+        snapshot = state.snapshot
+        if snapshot is None or state.draining:
+            raise HTTPException(503, "Review service unavailable", headers={"Retry-After": "5"})
+        return snapshot
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
+        return JSONResponse({"detail": "Invalid review request"}, status_code=422)
+
+    @app.get("/health/startup")
+    def startup() -> JSONResponse:
+        available = state.snapshot is not None
+        return JSONResponse({"status": "ok" if available else "starting", "probe": "startup"}, 200 if available else 503)
+
+    @app.get("/health/ready")
+    def ready() -> JSONResponse:
+        available = state.snapshot is not None and not state.draining
+        return JSONResponse({"status": "ok" if available else "not_ready", "probe": "readiness"},
+                            200 if available else 503)
+
+    @app.get("/health/live")
+    def live() -> dict[str, str]:
+        return {"status": "ok", "probe": "liveness"}
+
+    @app.get("/metrics")
+    def scrape() -> Response:
+        return Response(generate_latest(metrics.registry), headers={"Content-Type": CONTENT_TYPE_LATEST})
+
+    router = APIRouter(prefix="/api")
+
+    @router.get("/snapshot")
+    def snapshot_for_review(snapshot: Annotated[Snapshot, Depends(require_reviewer)]) -> Snapshot:
+        return snapshot
+
+    @router.post("/plans")
+    def create_plan(request: PlanRequest, snapshot: Annotated[Snapshot, Depends(require_reviewer)]) -> JSONResponse:
+        with metrics.operation("plan"):
+            return _json_result(PLANNERS[request.strategy](snapshot))
+
+    @router.post("/scenarios")
+    def create_scenario(request: Scenario, snapshot: Annotated[Snapshot, Depends(require_reviewer)]) -> JSONResponse:
+        try:
+            with metrics.operation("scenario"):
+                return _json_result(compare_scenario(snapshot, request))
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+
+    @router.get("/assignees/{issue_key}")
+    def assignees(issue_key: str, snapshot: Annotated[Snapshot, Depends(require_reviewer)]) -> JSONResponse:
+        try:
+            with metrics.operation("rank_assignees"):
+                return _json_result(rank_assignees(snapshot, issue_key))
+        except ValueError as error:
+            raise HTTPException(404, str(error)) from None
+
+    @router.get("/readiness")
+    def readiness(snapshot: Annotated[Snapshot, Depends(require_reviewer)]) -> JSONResponse:
+        with metrics.operation("readiness"):
+            return _json_result(sprint_readiness(snapshot))
+
+    app.include_router(router)
+    return app
+
+
+class ReviewServer(uvicorn.Server):
+    def __init__(self, config: uvicorn.Config, state: ReviewState, metrics: Metrics) -> None:
+        super().__init__(config)
+        self.review_state = state
+        self.metrics = metrics
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        self.review_state.draining = True
+        super().handle_exit(sig, frame)
+
+    async def shutdown(self, sockets: list[socket] | None = None) -> None:
+        self.review_state.draining = True
+        self.metrics.draining.set(1)
+        LOGGER.info("Review service is draining", extra={
+            "event": "shutdown_started", "drainTimeoutSeconds": DRAIN_TIMEOUT_SECONDS,
+            "activeTasks": len(self.server_state.tasks),
+        })
+        await super().shutdown(sockets)
+
+
+def main() -> None:
+    try:
+        config = AppConfig.load()
+    except ConfigError as error:
+        sys.stderr.write(json.dumps({
+            "timestamp": datetime.now(UTC).isoformat(), "level": "ERROR", "loggerName": LOGGER.name,
+            "event": "configuration_rejected", "message": str(error),
+        }) + "\n")
+        raise SystemExit(2) from None
+
+    configure_logging(config)
+    app = create_app(config)
+    server_config = uvicorn.Config(
+        app, host=config.host, port=config.port, access_log=False, log_config=None,
+        timeout_graceful_shutdown=DRAIN_TIMEOUT_SECONDS, proxy_headers=False,
+    )
+    ReviewServer(server_config, app.state.review, app.state.metrics).run()
+
+
+if __name__ == "__main__":
+    main()

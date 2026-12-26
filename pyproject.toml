@@ -4,13 +4,22 @@ version = "0.1.0"
 description = "Sprint planning and assignment review for Jira teams"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "fastapi>=0.128,<1",
     "httpx>=0.28,<1",
     "mcp>=1.27,<2",
+    "opentelemetry-api>=1.39,<2",
+    "opentelemetry-sdk>=1.39,<2",
+    "prometheus-client>=0.24,<1",
     "pydantic>=2.12,<3",
+    "starlette>=1.11,<2",
+    "uvicorn>=0.40,<1",
 ]
 
 [dependency-groups]
-dev = ["pytest>=9,<10"]
+dev = [
+    "anyio>=4.5,<5",
+    "pytest>=9,<10",
+]
 
 [tool.uv]
 required-version = "==0.9.17"
