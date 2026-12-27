@@ -92,7 +92,7 @@ $env:ITERA_REVIEW_TOKEN = uv run --locked python -c 'import secrets; print(secre
 uv run --locked python -m itera.api
 ```
 
-Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthetic sprint on loopback. Plans and scenarios are computed in memory. The API has no Jira write route or persistent review history.
+Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthetic sprint on loopback. Plan and scenario previews are computed in memory. Enable PostgreSQL to save review versions and their audit history. The service has no Jira write route.
 
 | Method and path | Input | Result |
 | --- | --- | --- |
@@ -101,8 +101,31 @@ Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthet
 | `POST /api/scenarios` | `{"unavailable":["asha"]}` | Baseline, simulated plan, and proposal changes |
 | `GET /api/assignees/ITER-9` | Issue key | Ranked candidates and exclusions |
 | `GET /api/readiness` | None | Decisions that need review |
+| `POST /api/reviews` | `{"strategy":"weighted"}` or `{"scenario":{"unavailable":["asha"]}}` | Saved version, input snapshot, proposal, and exact assignee diff |
+| `GET /api/reviews/{review_id}` | Review UUID | Latest saved version |
+| `GET /api/reviews/{review_id}/diff` | Review UUID | Exact assignee diff and version |
+| `GET /api/reviews/{review_id}/audit` | Review UUID | Audit events in version and sequence order |
 
-The startup, readiness, and liveness probes are `/health/startup`, `/health/ready`, and `/health/live`. `/metrics` exposes Prometheus data. These monitoring routes use no bearer token and are excluded from business HTTP metrics and routine access logs. Business requests emit JSON logs with a request ID and an OpenTelemetry trace ID. The local service has no remote trace exporter.
+The startup, readiness, and liveness probes are `/health/startup`, `/health/ready`, and `/health/live`. Ready also checks PostgreSQL when configured. `/metrics` exposes Prometheus data. These monitoring routes use no bearer token and are excluded from business HTTP metrics and routine access logs. Business requests emit JSON logs with a request ID and an OpenTelemetry trace ID. The local service has no remote trace exporter.
+
+### Enable saved reviews
+
+Use the pinned local PostgreSQL and Liquibase containers. Set distinct passwords for the migrator and the application in the process environment. Keep them stable while reusing the Compose volume. The migration runs separately from the application and must complete first.
+
+```powershell
+$env:ITERA_MIGRATION_PASSWORD = uv run --locked python -c 'import secrets; print(secrets.token_urlsafe(32))'
+$env:DB_PASSWORD = uv run --locked python -c 'import secrets; print(secrets.token_urlsafe(32))'
+$env:DB_HOST = '127.0.0.1'
+$env:DB_PORT = '55432'
+$env:DB_NAME = 'itera'
+$env:DB_USER = 'itera_app'
+docker compose up -d --wait db
+docker compose run --rm migrate validate
+docker compose run --rm migrate update
+uv run --locked python -m itera.api
+```
+
+Liquibase owns table and grant changes. The container bootstrap provisions the runtime login. That login can read and append review records. The migration owner has schema privileges. Restarting the service preserves the saved snapshot and diff. Fix schema issues with a follow-up changeset to preserve review history.
 
 ### Runtime settings
 
@@ -117,6 +140,12 @@ All settings are read at startup and require a restart to change. Non-sensitive 
 | `ITERA_REVIEW_TOKEN` | 32 to 128 URL-safe characters | Required | Secret. Reviewer authentication |
 | `ITERA_BUILD_VERSION` | Release identifier up to 40 characters | `dev` | Non-sensitive. Build metric and trace resource |
 | `ITERA_BUILD_COMMIT` | 7 to 40 lowercase hexadecimal characters or `unknown` | `unknown` | Non-sensitive. Build metric |
+| `DB_HOST` | Hostname or IP address | Required when enabling history | Non-sensitive. PostgreSQL client |
+| `DB_PORT` | Integer from 1 to 65535 | `5432` in the client, `55432` in Compose | Non-sensitive. Client and Compose loopback port |
+| `DB_NAME` | PostgreSQL database identifier | Required when enabling history | Non-sensitive. PostgreSQL client |
+| `DB_USER` | PostgreSQL role identifier | Required when enabling history | Non-sensitive. PostgreSQL client |
+| `DB_PASSWORD` | Nonempty password | Required when enabling history | Secret. Runtime client and local role bootstrap |
+| `ITERA_MIGRATION_PASSWORD` | PostgreSQL password | Required by Compose | Secret. Local migrator login and Liquibase |
 
 ### Metrics inventory
 
@@ -131,8 +160,8 @@ Itera maintainers own these local metrics. The HTTP middleware records method, c
 | `application_operations_total` | Counter of operations | `operation`, `outcome`. Review work outcomes |
 | `application_operation_duration_seconds` | Histogram in seconds | `operation`, `outcome`. Review work latency |
 | `application_operations_in_flight` | Gauge of operations | `operation`. Review work in progress |
-| `application_dependency_requests_total` | Counter of calls | `dependency`, `operation`, `outcome`. No samples in the fixture API |
-| `application_dependency_request_duration_seconds` | Histogram in seconds | `dependency`, `operation`, `outcome`. No samples in the fixture API |
+| `application_dependency_requests_total` | Counter of calls | `dependency`, `operation`, `outcome`. PostgreSQL calls when history is configured |
+| `application_dependency_request_duration_seconds` | Histogram in seconds | `dependency`, `operation`, `outcome`. PostgreSQL operation latency |
 | `application_draining` | Gauge 0 or 1 | None. Uvicorn drain state |
 
-Operations are `plan`, `scenario`, `readiness`, and `rank_assignees`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.
+Application operations are `plan`, `scenario`, `readiness`, `rank_assignees`, and `create_review`. The `postgres` dependency uses `verify_schema`, `readiness`, `create_review`, `read_review`, and `read_audit`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.

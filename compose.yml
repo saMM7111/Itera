@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    environment:
+      POSTGRES_DB: itera
+      POSTGRES_USER: itera_migrator
+      POSTGRES_PASSWORD: ${ITERA_MIGRATION_PASSWORD:?Set ITERA_MIGRATION_PASSWORD}
+      ITERA_RUNTIME_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    ports:
+      - "127.0.0.1:${DB_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./db/bootstrap-role.sql:/docker-entrypoint-initdb.d/01-runtime-role.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, itera_migrator, -d, itera]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: liquibase/liquibase:4.33.0@sha256:e116c935ba22b59a22165207f65c268e363269de30bb1fedacff3755c2abaa8c
+    environment:
+      LIQUIBASE_COMMAND_URL: jdbc:postgresql://db:5432/itera
+      LIQUIBASE_COMMAND_USERNAME: itera_migrator
+      LIQUIBASE_COMMAND_PASSWORD: ${ITERA_MIGRATION_PASSWORD:?Set ITERA_MIGRATION_PASSWORD}
+      LIQUIBASE_COMMAND_CHANGELOG_FILE: changelog.sql
+      LIQUIBASE_SEARCH_PATH: /liquibase/changelog
+    command: [update]
+    volumes:
+      - ./db/changelog:/liquibase/changelog:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

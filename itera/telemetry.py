@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
@@ -24,7 +24,8 @@ LOGGER = logging.getLogger("itera.http")
 MONITOR_PATHS = frozenset({"/metrics", "/health/startup", "/health/ready", "/health/live", "/health"})
 HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"})
 HTTP_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 7.5, 10)
-Operation = Literal["plan", "scenario", "readiness", "rank_assignees"]
+Operation = Literal["plan", "scenario", "readiness", "rank_assignees", "create_review"]
+DatabaseOperation = Literal["verify_schema", "readiness", "create_review", "read_review", "read_audit"]
 
 
 def _metric_failure(location: str) -> None:
@@ -50,6 +51,30 @@ def _track_active(gauge: Gauge, location: str) -> Iterator[None]:
                 gauge.dec()
             except Exception:
                 _metric_failure(location)
+
+
+@contextmanager
+def _track_outcome(counter: Counter, duration: Histogram, labels: tuple[str, ...], location: str) -> Iterator[None]:
+    start = perf_counter()
+    outcome = "success"
+    try:
+        yield
+    except (Exception, asyncio.CancelledError) as error:
+        if isinstance(error, TimeoutError):
+            outcome = "timeout"
+        elif isinstance(error, asyncio.CancelledError):
+            outcome = "cancelled"
+        elif isinstance(error, ValueError):
+            outcome = "rejected"
+        else:
+            outcome = "error"
+        raise
+    finally:
+        try:
+            counter.labels(*labels, outcome).inc()
+            duration.labels(*labels, outcome).observe(perf_counter() - start)
+        except Exception:
+            _metric_failure(location)
 
 
 class Metrics:
@@ -84,27 +109,13 @@ class Metrics:
 
     @contextmanager
     def operation(self, operation: Operation) -> Iterator[None]:
-        start = perf_counter()
-        outcome = "success"
-        with _track_active(self.operations_active.labels(operation), "operation_metrics"):
-            try:
-                yield
-            except (Exception, asyncio.CancelledError) as error:
-                if isinstance(error, TimeoutError):
-                    outcome = "timeout"
-                elif isinstance(error, asyncio.CancelledError):
-                    outcome = "cancelled"
-                elif isinstance(error, ValueError):
-                    outcome = "rejected"
-                else:
-                    outcome = "error"
-                raise
-            finally:
-                try:
-                    self.operations.labels(operation, outcome).inc()
-                    self.operation_duration.labels(operation, outcome).observe(perf_counter() - start)
-                except Exception:
-                    _metric_failure("operation_metrics")
+        with _track_active(self.operations_active.labels(operation), "operation_metrics"), _track_outcome(
+            self.operations, self.operation_duration, (operation,), "operation_metrics",
+        ):
+            yield
+
+    def postgres_operation(self, operation: DatabaseOperation) -> AbstractContextManager[None]:
+        return _track_outcome(self.dependency_requests, self.dependency_duration, ("postgres", operation), "db_metrics")
 
 
 class JsonFormatter(logging.Formatter):

@@ -1,5 +1,6 @@
 """Local HTTP entry point for reviewing a synthetic sprint."""
 
+import asyncio
 import json
 import logging
 import sys
@@ -11,6 +12,7 @@ from secrets import compare_digest
 from socket import socket
 from types import FrameType
 from typing import Annotated, Literal
+from uuid import UUID
 
 import uvicorn
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -28,6 +30,8 @@ from .config import AppConfig, ConfigError
 from .fixtures import demo_snapshot
 from .planner import plan_greedy, plan_weighted, rank_assignees
 from .rebalance import plan_rebalanced
+from .review_store import ReviewStore, StoreTimeout, StoreUnavailable
+from .reviews import ReviewRequest, ReviewRun, build_review
 from .scenarios import Scenario, compare_scenario
 from .snapshot import Snapshot, SnapshotRecord
 from .telemetry import Metrics, ObserveRequests, configure_logging
@@ -56,6 +60,7 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     config = AppConfig.load() if config is None else config
     state = ReviewState()
     metrics = Metrics(config)
+    store = ReviewStore(config.database, metrics) if config.database is not None else None
     provider = tracer_provider or TracerProvider(
         sampler=ALWAYS_ON, resource=Resource({"service.name": config.service, "service.version": config.build_version}),
     )
@@ -64,9 +69,11 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     async def lifespan(app: FastAPI):
         state.draining = False
         metrics.draining.set(0)
-        state.snapshot = demo_snapshot()
-        LOGGER.info("Fixture available for review", extra={"event": "startup_completed"})
         try:
+            if store is not None:
+                await asyncio.to_thread(store.check_schema)
+            state.snapshot = demo_snapshot()
+            LOGGER.info("Fixture available for review", extra={"event": "startup_completed"})
             yield
         finally:
             state.draining = True
@@ -94,6 +101,18 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     async def validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
         return JSONResponse({"detail": "Invalid review request"}, status_code=422)
 
+    async def database_error(request: Request, error: Exception) -> JSONResponse:
+        return JSONResponse({"detail": "Review database unavailable"}, status_code=503,
+                            headers={"Retry-After": "5"})
+
+    app.add_exception_handler(StoreUnavailable, database_error)
+    app.add_exception_handler(StoreTimeout, database_error)
+
+    def require_store() -> ReviewStore:
+        if store is None:
+            raise HTTPException(503, "Review database is not configured")
+        return store
+
     @app.get("/health/startup")
     def startup() -> JSONResponse:
         available = state.snapshot is not None
@@ -102,8 +121,14 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     @app.get("/health/ready")
     def ready() -> JSONResponse:
         available = state.snapshot is not None and not state.draining
-        return JSONResponse({"status": "ok" if available else "not_ready", "probe": "readiness"},
-                            200 if available else 503)
+        checks = {}
+        if available and store is not None:
+            available = store.check_available()
+            checks["database"] = "ok" if available else "unavailable"
+        body: dict[str, str | dict[str, str]] = {"status": "ok" if available else "not_ready", "probe": "readiness"}
+        if checks:
+            body["checks"] = checks
+        return JSONResponse(body, 200 if available else 503)
 
     @app.get("/health/live")
     def live() -> dict[str, str]:
@@ -144,6 +169,44 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     def readiness(snapshot: Annotated[Snapshot, Depends(require_reviewer)]) -> JSONResponse:
         with metrics.operation("readiness"):
             return _json_result(sprint_readiness(snapshot))
+
+    @router.post("/reviews", status_code=201)
+    def save_review(request: ReviewRequest, snapshot: Annotated[Snapshot, Depends(require_reviewer)]) -> JSONResponse:
+        database = require_store()
+        try:
+            with metrics.operation("create_review"):
+                if request.scenario is None:
+                    result = PLANNERS[request.strategy or "weighted"](snapshot)
+                else:
+                    result = compare_scenario(snapshot, request.scenario)
+                proposal = jsonable_encoder(result, custom_encoder={Decimal: str})
+                record = build_review(snapshot, request, result, proposal)
+                database.insert(record)
+        except ValueError:
+            raise HTTPException(422, "Invalid review scope") from None
+        return JSONResponse(record.model_dump(mode="json"), status_code=201)
+
+    def find_review(review_id: UUID) -> ReviewRun:
+        record = require_store().get(review_id)
+        if record is None:
+            raise HTTPException(404, "Review not found")
+        return record
+
+    @router.get("/reviews/{review_id}", dependencies=[Depends(require_reviewer)])
+    def stored_review(review_id: UUID) -> JSONResponse:
+        return _json_result(find_review(review_id))
+
+    @router.get("/reviews/{review_id}/diff", dependencies=[Depends(require_reviewer)])
+    def stored_diff(review_id: UUID) -> JSONResponse:
+        record = find_review(review_id)
+        return _json_result({"review_id": record.review_id, "version": record.version, "diff": record.diff})
+
+    @router.get("/reviews/{review_id}/audit", dependencies=[Depends(require_reviewer)])
+    def stored_audit(review_id: UUID) -> JSONResponse:
+        events = require_store().audit(review_id)
+        if not events:
+            raise HTTPException(404, "Review not found")
+        return _json_result({"review_id": review_id, "events": events})
 
     app.include_router(router)
     return app
