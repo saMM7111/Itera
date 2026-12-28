@@ -1,0 +1,144 @@
+"use strict";
+
+const login = document.querySelector("#login");
+const loginForm = document.querySelector("#login-form");
+const workspace = document.querySelector("#workspace");
+const nav = document.querySelector("#review-nav");
+const notice = document.querySelector("#notice");
+const signOut = document.querySelector("#sign-out");
+let token = "";
+let busy = false;
+
+function announce(message, error = false) {
+  notice.textContent = message;
+  notice.hidden = !message;
+  notice.dataset.error = String(error);
+}
+
+function setBusy(next) {
+  busy = next;
+  workspace.setAttribute("aria-busy", String(next));
+  for (const button of document.querySelectorAll("#login-form button, #workspace button")) {
+    button.disabled = next;
+  }
+}
+
+function closeWorkspace() {
+  token = "";
+  workspace.replaceChildren();
+  workspace.hidden = true;
+  nav.hidden = true;
+  signOut.hidden = true;
+  login.hidden = false;
+  loginForm.reset();
+}
+
+async function request(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    cache: "no-store",
+    headers: { ...options.headers, Authorization: `Bearer ${token}` },
+  });
+  if (response.status === 401) {
+    closeWorkspace();
+    throw new Error("Enter a valid review token to open the workspace.");
+  }
+  if (!response.ok) {
+    const message = await response.json().catch(() => ({}));
+    throw new Error(typeof message.detail === "string" ? message.detail : "The review request failed.");
+  }
+  return response;
+}
+
+function scenarioPath(path, leave) {
+  return leave ? `${path}?${new URLSearchParams({ leave })}` : path;
+}
+
+async function run(action) {
+  if (busy) return;
+  setBusy(true);
+  announce("");
+  try {
+    await action();
+  } catch (error) {
+    announce(error.message || "The review request failed.", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function showWorkspace(leave = "", focus = "#workspace-title") {
+  const response = await request(scenarioPath("/review/workspace", leave));
+  // The authenticated fragment is rendered by Jinja with autoescaping enabled.
+  workspace.innerHTML = await response.text();
+  login.hidden = true;
+  loginForm.reset();
+  workspace.hidden = false;
+  nav.hidden = false;
+  signOut.hidden = false;
+  workspace.querySelector(focus)?.focus({ preventScroll: true });
+}
+
+loginForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  run(async () => {
+    token = document.querySelector("#review-token").value.trim();
+    await showWorkspace();
+  });
+});
+
+signOut.addEventListener("click", () => {
+  if (busy) return;
+  closeWorkspace();
+  announce("");
+  document.querySelector("#review-token").focus();
+});
+
+workspace.addEventListener("submit", (event) => {
+  if (event.target.id !== "scenario-form") return;
+  event.preventDefault();
+  const leave = new FormData(event.target).get("leave");
+  run(() => showWorkspace(leave, leave ? "#scenario-result" : "#leave"));
+});
+
+workspace.addEventListener("click", (event) => {
+  const issueLink = event.target.closest('a[href^="#ticket-"]');
+  if (issueLink) {
+    document.querySelector("#backlog").open = true;
+    return;
+  }
+  const button = event.target.closest("button[data-action]");
+  if (!button) return;
+  const { action, leave } = button.dataset;
+  if (action === "reset") run(() => showWorkspace("", "#leave"));
+  if (action === "export") run(async () => {
+    const response = await request(scenarioPath("/review/export", leave));
+    const report = await response.text();
+    const exportUrl = URL.createObjectURL(new Blob([report], { type: "application/json" }));
+    const link = Object.assign(document.createElement("a"), {
+      href: exportUrl, download: "itera-dry-run.json",
+    });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(exportUrl), 1000);
+  });
+  if (action === "save") run(async () => {
+    const payload = leave ? { scenario: { unavailable: [leave] } } : { strategy: "rebalanced" };
+    const response = await request("/api/reviews", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const review = await response.json();
+    announce(`Saved review version ${review.version}. Review ID ${review.review_id}.`);
+  });
+});
+
+nav.addEventListener("click", (event) => {
+  const link = event.target.closest("a");
+  if (!link) return;
+  nav.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  link.setAttribute("aria-current", "location");
+  if (link.hash === "#backlog") document.querySelector("#backlog").open = true;
+});

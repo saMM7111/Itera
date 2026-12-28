@@ -1,0 +1,113 @@
+{% macro issue_link(key) -%}
+  {%- if key in issues -%}<a class="issue-link" href="#ticket-{{ key }}">{{ key }}</a>{%- else -%}<span class="issue-link muted">{{ key }}</span>{%- endif -%}
+{%- endmacro %}
+{% macro owner(account) -%}{{ names.get(account, 'Unassigned' if account is none else account) }}{%- endmacro %}
+
+<section id="overview" class="heading" aria-labelledby="workspace-title">
+  <div>
+    <div class="source-row"><span class="badge source"><span class="status-dot"></span>{{ snapshot.source | capitalize }} data</span><span class="badge dry-run">Dry run</span></div>
+    <h1 id="workspace-title" tabindex="-1">Sprint review</h1>
+    <p class="subtitle">{{ snapshot.sprint_name }} <span aria-hidden="true">·</span> {{ snapshot.project_key }} <span aria-hidden="true">·</span> {{ snapshot.captured_at.strftime('%d %b %Y') }}</p>
+  </div>
+  <div class="heading-actions">
+    <button type="button" class="button secondary" data-action="export" data-leave="{{ leave or '' }}">Export dry run</button>
+    {% if can_save and plan %}<button type="button" class="button primary" data-action="save" data-leave="{{ leave or '' }}">Save review</button>{% endif %}
+  </div>
+</section>
+
+<dl class="summary-grid" aria-label="Sprint totals">
+  <div><dt>Sprint budget</dt><dd>{{ snapshot.budget_points }} <small>pts</small></dd></div>
+  <div><dt>Committed work</dt><dd>{{ committed_points }} <small>pts</small></dd></div>
+  <div><dt>Proposed work</dt><dd>{% if plan %}{{ plan.proposed_points }} <small>pts</small>{% else %}Unavailable{% endif %}</dd></div>
+  <div><dt>Backlog</dt><dd>{{ backlog_count }} <small>issues</small></dd></div>
+</dl>
+
+<div class="review-grid">
+  <section class="panel workload" aria-labelledby="workload-title">
+    <header class="panel-header">
+      <div><h2 id="workload-title">Team workload</h2><p>Committed and proposed points by owner</p></div>
+      <span class="badge subtle">{{ workloads | length }} members</span>
+    </header>
+    <div class="workload-labels"><span>Team member</span><span><i class="legend current"></i>Current</span><span><i class="legend proposed"></i>Proposed</span></div>
+    <ul class="workload-list">
+      {% for member in workloads %}
+      <li class="workload-row">
+        <div class="person"><span class="avatar" aria-hidden="true">{{ member.initials }}</span><span><strong>{{ member.name }}</strong><small>{{ member.capacity }} pts capacity{% if not member.available %} · Unavailable{% endif %}</small></span></div>
+        <div class="bar-cell"><progress class="current-bar" value="{{ member.current }}" max="{{ [member.capacity, 1] | max }}" aria-label="{{ member.name }} current workload"></progress><span>{{ member.current }}</span></div>
+        <div class="bar-cell">{% if member.proposed is not none %}<progress class="proposed-bar" value="{{ member.proposed }}" max="{{ [member.capacity, 1] | max }}" aria-label="{{ member.name }} proposed workload"></progress><span>{{ member.proposed }}</span>{% else %}<span class="muted">Unavailable</span>{% endif %}</div>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+
+  <aside class="review-aside" aria-label="Scenario and sprint context">
+    <section class="panel scenario" aria-labelledby="scenario-title">
+      <header class="panel-header"><div><h2 id="scenario-title">What-if scenario</h2><p>Compare the plan if someone is unavailable.</p></div><span class="scenario-mark" aria-hidden="true">↗</span></header>
+      <form id="scenario-form">
+        <label for="leave">Unavailable team member</label>
+        <select name="leave" id="leave">
+          <option value="">Use current availability</option>
+          {% for member in snapshot.members if member.available %}<option value="{{ member.account_id }}"{% if leave == member.account_id %} selected{% endif %}>{{ member.name }}</option>{% endfor %}
+        </select>
+        <button class="button primary" type="submit">Compare scenario</button>
+        {% if leave %}<button class="text-button" type="button" data-action="reset">Reset scenario</button>{% endif %}
+      </form>
+      {% if leave %}<div class="inline-state" id="scenario-result" tabindex="-1"><span class="status-dot"></span>{{ owner(leave) }} is unavailable in this preview.</div>{% endif %}
+    </section>
+
+    <section class="panel signals" id="signals" aria-labelledby="signals-title">
+      <header class="panel-header"><div><h2 id="signals-title">Sprint signals</h2><p>Decisions in the captured sprint</p></div><span class="badge warning">{{ signals | length }}</span></header>
+      {% if signals %}
+        <ul class="signal-list">
+        {% for signal in signals %}
+          <li><span class="signal-dot" aria-hidden="true"></span><div><strong>{{ {'blocker': 'Open dependency', 'workload': 'Capacity risk', 'missing_estimate': 'Missing estimate', 'cycle': 'Dependency cycle', 'budget': 'Budget exceeded', 'unassigned_commitment': 'Unassigned commitment'}.get(signal.kind, signal.kind | replace('_', ' ') | capitalize) }}</strong><p>{{ signal.detail }}</p><div class="evidence-links">{% for key in signal.issue_keys %}{{ issue_link(key) }}{% endfor %}</div></div></li>
+        {% endfor %}
+        </ul>
+      {% else %}<p class="empty">No open decisions.</p>{% endif %}
+    </section>
+
+    <section class="panel standup" aria-labelledby="standup-title">
+      <header class="panel-header"><div><h2 id="standup-title">Standup brief</h2><p>Changes since the previous snapshot</p></div></header>
+      {% if standup.evidence %}<ul class="standup-list">{% for item in standup.evidence %}<li>{{ issue_link(item.issue_keys[0]) }}<p>{{ item.detail }}</p></li>{% endfor %}</ul>
+      {% elif standup.status == 'missing_history' %}<p class="empty">No comparable sprint snapshot is available.</p>
+      {% else %}<p class="empty">No observed changes.</p>{% endif %}
+    </section>
+  </aside>
+
+  <section class="panel assignments" id="assignments" aria-labelledby="assignments-title">
+    <header class="panel-header"><div><h2 id="assignments-title">Proposed assignments</h2><p>{{ assignments | length }} planned tickets{% if reassignments %} · {{ reassignments | length }} existing commitments move{% endif %}</p></div></header>
+    {% if plan_issue %}<div class="plan-issue"><strong>This scenario needs review.</strong><p>{{ plan_issue }}</p><div class="evidence-links">{% for key in affected %}{{ issue_link(key) }}{% endfor %}</div></div>{% endif %}
+    {% if assignments %}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Issue</th><th scope="col">Current owner</th><th scope="col">Proposed owner</th><th scope="col" class="points-col">Points</th><th scope="col">Review</th></tr></thead>
+        <tbody>
+        {% for item in assignments %}
+          <tr>
+            <th scope="row">{{ issue_link(item.issue_key) }}<span class="issue-summary">{{ issues[item.issue_key].summary }}</span></th>
+            <td class="muted">{{ owner(item.current_assignee_id) }}</td><td><strong>{{ owner(item.proposed_assignee_id) }}</strong></td><td class="points-col">{{ item.points }}</td>
+            <td>{% if item.issue_key in reassignments %}<span class="badge change">Reassignment</span><small class="review-detail">{{ item.reason | replace('_', ' ') | capitalize }}</small>
+                {% else %}<details class="ranking"><summary>Ranked option</summary><p>Score {{ '%.2f' | format(item.ranking.score) }}</p>
+                  {% if item.alternative %}<p>{{ owner(item.alternative.account_id) }} · {{ item.alternative.reason | replace('_', ' ') }}</p>{% endif %}
+                </details>{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% elif not plan_issue %}<p class="empty">There are no assignment changes to review.</p>{% endif %}
+  </section>
+
+</div>
+
+<details class="panel backlog" id="backlog">
+  <summary class="panel-header"><span><strong>Captured issues</strong><small>{{ snapshot.issues | length }} records</small></span></summary>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">Key</th><th scope="col">Summary</th><th scope="col">Status</th><th scope="col">Priority</th><th scope="col" class="points-col">Points</th></tr></thead>
+      <tbody>{% for issue in snapshot.issues %}
+        <tr id="ticket-{{ issue.key }}" tabindex="-1"><th scope="row">{{ issue.key }}</th><td>{{ issue.summary }}</td><td>{{ issue.state | replace('_', ' ') | capitalize }}</td><td>{{ issue.priority | capitalize }}</td><td class="points-col">{{ issue.points if issue.points is not none else 'Unknown' }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+</details>

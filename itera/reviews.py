@@ -55,19 +55,23 @@ def build_review(
     proposal: dict[str, JsonValue],
 ) -> ReviewRun:
     selected = result.scenario if isinstance(result, ScenarioComparison) else result
-    assignments: tuple[Assignment, ...] | None
-    if isinstance(selected, RebalancedPlan):
-        assignments = (
-            (*selected.reassignments, *selected.sprint_plan.assignments) if selected.sprint_plan is not None else None
-        )
-    else:
-        assignments = selected.assignments
+    return ReviewRun(review_id=uuid4(), version=1, created_at=datetime.now(UTC),
+                     snapshot=snapshot, request=request, proposal=proposal, diff=assignee_diff(selected))
 
-    diff = None if assignments is None else tuple(
+
+def proposed_assignments(plan: SprintPlan | RebalancedPlan) -> tuple[Assignment, ...] | None:
+    if isinstance(plan, SprintPlan):
+        return plan.assignments
+    if plan.sprint_plan is None:
+        return None
+    return (*plan.reassignments, *plan.sprint_plan.assignments)
+
+
+def assignee_diff(plan: SprintPlan | RebalancedPlan) -> tuple[AssigneeDiff, ...] | None:
+    assignments = proposed_assignments(plan)
+    return None if assignments is None else tuple(
         AssigneeDiff(issue_key=assignment.issue_key, before=assignment.current_assignee_id,
                      after=assignment.proposed_assignee_id, points=assignment.points)
         for assignment in sorted(assignments, key=lambda item: item.issue_key)
         if assignment.current_assignee_id != assignment.proposed_assignee_id
     )
-    return ReviewRun(review_id=uuid4(), version=1, created_at=datetime.now(UTC),
-                     snapshot=snapshot, request=request, proposal=proposal, diff=diff)

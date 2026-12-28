@@ -92,6 +92,8 @@ $env:ITERA_REVIEW_TOKEN = uv run --locked python -c 'import secrets; print(secre
 uv run --locked python -m itera.api
 ```
 
+Open [the local workspace](http://127.0.0.1:8000/) and enter the bearer token from the shell that started Itera. Compare team workload, simulate leave, inspect ranked alternatives, and follow evidence links to captured issues. Export the current preview as JSON with **Export dry run**. If PostgreSQL is configured, **Save review** records the current proposal and its version.
+
 Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthetic sprint on loopback. Plan and scenario previews are computed in memory. Enable PostgreSQL to save review versions and their audit history. The service has no Jira write route.
 
 | Method and path | Input | Result |

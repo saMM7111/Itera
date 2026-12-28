@@ -27,6 +27,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from .analysis import sprint_readiness
 from .config import AppConfig, ConfigError
+from .dashboard import add_dashboard
 from .fixtures import demo_snapshot
 from .planner import plan_greedy, plan_weighted, rank_assignees
 from .rebalance import plan_rebalanced
@@ -209,6 +210,7 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
         return _json_result({"review_id": review_id, "events": events})
 
     app.include_router(router)
+    add_dashboard(app, require_reviewer, metrics, can_save=store is not None)
     return app
 
 

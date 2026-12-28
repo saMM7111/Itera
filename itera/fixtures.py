@@ -1,6 +1,6 @@
 """Synthetic sprint shared by the local demo and planner checks."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from .snapshot import Issue, Member, Snapshot
 
@@ -81,3 +81,16 @@ def demo_snapshot() -> Snapshot:
         members=members,
         issues=issues,
     )
+
+
+def demo_previous_snapshot() -> Snapshot:
+    snapshot = demo_snapshot()
+    captured_at = snapshot.captured_at - timedelta(days=1)
+    return snapshot.model_copy(update={
+        "captured_at": captured_at,
+        "issues": tuple(
+            issue.model_copy(update={"updated_at": captured_at,
+                                     "state": "todo" if issue.key in {"ITER-1", "ITER-2"} else issue.state})
+            for issue in snapshot.issues if issue.key != "ITER-30"
+        ),
+    })

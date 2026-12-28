@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Itera · Sprint review</title>
+  <link rel="stylesheet" href="/assets/review.css">
+  <script src="/assets/review.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to review</a>
+  <div class="layout">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="Itera home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Itera</a>
+      <nav aria-label="Review sections" id="review-nav" hidden>
+        <a href="#overview" aria-current="location"><span aria-hidden="true">◫</span>Overview</a>
+        <a href="#assignments"><span aria-hidden="true">☷</span>Assignments</a>
+        <a href="#signals"><span aria-hidden="true">◇</span>Sprint signals</a>
+        <a href="#backlog"><span aria-hidden="true">▤</span>Backlog</a>
+      </nav>
+      <div class="sidebar-bottom"><span class="status-dot"></span>Local workspace</div>
+    </aside>
+    <main id="main" class="main">
+      <div class="topbar"><span>Planning workspace</span><button id="sign-out" class="text-button" type="button" hidden>Sign out</button></div>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <section id="login" class="login-card" aria-labelledby="login-title">
+        <div class="login-mark" aria-hidden="true">◫</div>
+        <h1 id="login-title">Open sprint review</h1>
+        <p>Enter the review token from the shell that started Itera.</p>
+        <form id="login-form">
+          <label for="review-token">Review token</label>
+          <input id="review-token" type="password" autocomplete="off" required>
+          <button type="submit" class="button primary">Open workspace</button>
+        </form>
+        <noscript>Enable JavaScript to send the token to the local review service.</noscript>
+      </section>
+      <div id="workspace" hidden></div>
+    </main>
+  </div>
+</body>
+</html>
