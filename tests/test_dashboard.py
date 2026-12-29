@@ -30,6 +30,7 @@ async def test_html_shell_works_without_auth_and_keeps_fixture_data_protected():
         assert "frame-ancestors 'none'" in shell.headers["Content-Security-Policy"]
         assert TOKEN not in shell.text and "ITER-3" not in shell.text
         assert (await client.get("/assets/review.css")).status_code == 200
+        assert (await client.get("/assets/workspace.jinja")).status_code == 404
         assert (await client.get("/review/workspace")).status_code == 401
         assert (await client.get("/review/export")).status_code == 401
 
@@ -47,6 +48,7 @@ async def test_fixture_workspace_simulates_leave_and_exports_the_exact_preview()
         assert dashboard.status_code == 200
         assert "Asha is unavailable in this preview" in dashboard.text
         assert "Fixture data" in dashboard.text and "Current" in dashboard.text and "Proposed" in dashboard.text
+        assert "{{" not in dashboard.text and "{%" not in dashboard.text
         assert "Ranked option" in dashboard.text and "Standup brief" in dashboard.text
         assert 'href="#ticket-ITER-4"' in dashboard.text
         assert report.headers["Cache-Control"] == "no-store"

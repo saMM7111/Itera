@@ -13,7 +13,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import Environment, FileSystemLoader
 
 from .analysis import analyze, sprint_readiness
 from .fixtures import demo_previous_snapshot
@@ -119,12 +119,12 @@ def add_dashboard(
     app: FastAPI, require_reviewer: Callable[..., Snapshot], find_review: Callable[[UUID, int | None], ReviewRun],
     metrics: Metrics, *, can_save: bool,
 ) -> None:
-    templates = Environment(loader=FileSystemLoader(WEB / "templates"), autoescape=select_autoescape(("html",)))
+    templates = Environment(loader=FileSystemLoader(WEB / "templates"), autoescape=True)
     app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
 
     @app.get("/", response_class=HTMLResponse)
     def home() -> HTMLResponse:
-        return HTMLResponse(templates.get_template("shell.html").render(), headers=PAGE_HEADERS)
+        return HTMLResponse(templates.get_template("shell.jinja").render(), headers=PAGE_HEADERS)
 
     @app.get("/review/workspace", response_class=HTMLResponse)
     async def workspace(
@@ -153,7 +153,7 @@ def add_dashboard(
         committed_points = sum(issue.points for issue in snapshot.issues
                                if issue.state in {"todo", "in_progress"} and issue.points is not None)
         budget = scope.budget_points if scope is not None and scope.budget_points is not None else snapshot.budget_points
-        html = templates.get_template("workspace.html").render(
+        html = templates.get_template("workspace.jinja").render(
             snapshot=snapshot, issues=issues, names=names, can_save=can_save, plan=plan, review=review, revision=revision,
             leave=scope.unavailable[0] if scope is not None and len(scope.unavailable) == 1 else None,
             unavailable=scope.unavailable if scope is not None else (), active_budget=budget,

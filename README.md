@@ -2,6 +2,8 @@
 
 Itera helps sprint reviewers turn a Jira backlog into a feasible plan and inspect proposed assignment changes before approving them.
 
+See [Open the browser workspace](#local-review-api) to run the dashboard locally.
+
 ## Run the fixture
 
 Install Python 3.13 and [uv](https://docs.astral.sh/uv/getting-started/installation/) `0.9.17`. The fixture uses synthetic data and requires no Jira or model credentials.
@@ -84,15 +86,15 @@ uv run --locked python -m itera dependencies --snapshot .tooling/jira-snapshot.j
 
 ## Local review API
 
-Start the service from PowerShell. The generated bearer token stays in the current shell environment.
+From the repository root in PowerShell, launch Itera and copy the generated local review token to your clipboard.
 
 ```powershell
-$env:APP_ENV = 'local'
-$env:ITERA_REVIEW_TOKEN = uv run --locked python -c 'import secrets; print(secrets.token_urlsafe(32))'
-uv run --locked python -m itera.api
+.\Start-Itera.ps1 -CopyReviewToken
 ```
 
-Open [the local workspace](http://127.0.0.1:8000/) and enter the bearer token from the shell that started Itera. Compare team workload, simulate leave, inspect ranked alternatives, and follow evidence links to captured issues. Export the current preview as JSON with **Export dry run**. The [sample dry-run report](examples/fixture-leave-report.json) shows the proposal when Asha is unavailable.
+Keep the terminal open, visit [the local workspace](http://127.0.0.1:8000/), and paste the token. Itera renders the `.jinja` templates through the server. Compare team workload, simulate leave, inspect ranked alternatives, and follow evidence links to captured issues. Export the current preview as JSON with **Export dry run**. The [sample dry-run report](examples/fixture-leave-report.json) shows the proposal when Asha is unavailable.
+
+To launch without using the clipboard, set `APP_ENV=local` and `ITERA_REVIEW_TOKEN` in the process environment and run `uv run --locked python -m itera.api`.
 
 With PostgreSQL configured, **Save review** records the exact proposal and opens a bookmarkable review URL. On an open review, choose **Preview revision** and **Save revision** to create a new version. **Reject review** closes the current version and records a decision. A saved review can export its original diff after a restart. Use **New preview** to start fresh after rejection.
 
@@ -128,7 +130,7 @@ $env:DB_USER = 'itera_app'
 docker compose up -d --wait db
 docker compose run --rm migrate validate
 docker compose run --rm migrate update
-uv run --locked python -m itera.api
+.\Start-Itera.ps1 -CopyReviewToken
 ```
 
 Liquibase owns table and grant changes. The container bootstrap provisions the runtime login. That login can read and append review records. The migration owner has schema privileges. Restarting the service preserves the saved snapshot and diff. Revisions and rejections serialize on the review ID. A stale request gets HTTP `409`. Repeating a rejection of the same current version returns the existing decision. Fix schema issues with a follow-up changeset to preserve review history.
