@@ -1,3 +1,4 @@
+import asyncio
 import os
 from uuid import UUID, uuid4
 
@@ -144,3 +145,54 @@ def test_failed_audit_insert_rolls_back_the_review_row(migrated_postgres, monkey
 
     assert store.get(run.review_id) is None
     assert not store.audit(run.review_id)
+
+
+@pytest.mark.anyio
+async def test_revision_preserves_previous_diff_and_rejection_is_idempotent(migrated_postgres):
+    app = create_app(migrated_postgres)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        initial = (await client.post("/api/reviews", headers=AUTH, json={"strategy": "rebalanced"})).json()
+        path = f"/api/reviews/{initial['review_id']}"
+        revision = {"version": 1, "request": {"scenario": {"unavailable": ["asha"]}}}
+        assert (await client.post(f"{path}/revise", json=revision)).status_code == 401
+        updated = await client.post(f"{path}/revise", headers=AUTH, json=revision)
+        assert updated.status_code == 201
+        assert updated.json()["version"] == 2
+        assert updated.json()["diff"] != initial["diff"]
+        assert (await client.get(f"{path}/diff?version=1", headers=AUTH)).json()["diff"] == initial["diff"]
+        assert (await client.post(f"{path}/reject", headers=AUTH, json={"version": 1})).status_code == 409
+
+        for _ in range(2):
+            rejected = await client.post(f"{path}/reject", headers=AUTH, json={"version": 2})
+            assert rejected.status_code == 200 and rejected.json()["status"] == "rejected"
+        assert (await client.post(f"{path}/revise", headers=AUTH, json={**revision, "version": 2})).status_code == 409
+        events = (await client.get(f"{path}/audit", headers=AUTH)).json()["events"]
+        assert [(item["version"], item["sequence"], item["action"]) for item in events] == [
+            (1, 1, "review_created"), (2, 1, "review_revised"), (2, 2, "review_rejected")
+        ]
+
+        saved_view = await client.get(f"/review/workspace?review_id={initial['review_id']}", headers=AUTH)
+        assert saved_view.status_code == 200 and "Version 2 · Rejected" in saved_view.text
+        assert "Reject review" not in saved_view.text
+        export = (await client.get(f"/review/export?review_id={initial['review_id']}&version=1", headers=AUTH)).json()
+        assert export["dry_run"] is True and export["version"] == 1 and export["diff"] == initial["diff"]
+
+
+@pytest.mark.anyio
+async def test_concurrent_rejection_and_revision_only_commit_one_transition(migrated_postgres):
+    app = create_app(migrated_postgres)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        initial = (await client.post("/api/reviews", headers=AUTH, json={"strategy": "rebalanced"})).json()
+        path = f"/api/reviews/{initial['review_id']}"
+        reject, revise = await asyncio.gather(
+            client.post(f"{path}/reject", headers=AUTH, json={"version": 1}),
+            client.post(f"{path}/revise", headers=AUTH, json={"version": 1, "request": {"strategy": "weighted"}}),
+        )
+
+        assert (reject.status_code, revise.status_code) in {(200, 409), (409, 201)}
+        events = (await client.get(f"{path}/audit", headers=AUTH)).json()["events"]
+        assert len(events) == 2

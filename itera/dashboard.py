@@ -6,7 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
@@ -16,8 +17,8 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from .analysis import analyze, sprint_readiness
 from .fixtures import demo_previous_snapshot
-from .rebalance import RebalancedPlan, plan_rebalanced
-from .reviews import assignee_diff, proposed_assignments
+from .rebalance import plan_rebalanced
+from .reviews import AssigneeDiff, ReviewRequest, ReviewRun, assignee_diff
 from .scenarios import Scenario, compare_scenario
 from .snapshot import Snapshot
 from .telemetry import Metrics
@@ -52,20 +53,46 @@ class Workload:
     proposed: Decimal | None
 
 
-def _select_plan(snapshot: Snapshot, leave: str | None) -> RebalancedPlan:
-    if leave is None:
-        return plan_rebalanced(snapshot)
-    try:
-        return compare_scenario(snapshot, Scenario(unavailable=(leave,))).scenario
-    except ValueError:
-        raise HTTPException(422, "Choose a team member from this sprint") from None
+@dataclass(frozen=True)
+class DashboardView:
+    snapshot: Snapshot
+    request: ReviewRequest
+    proposal: dict[str, Any]
+    diff: tuple[AssigneeDiff, ...] | None
 
 
-def _workloads(snapshot: Snapshot, result: RebalancedPlan, leave: str | None) -> tuple[Workload, ...]:
+def _dashboard_view(
+    snapshot: Snapshot, review: ReviewRun | None, leave: str | None, revision: bool, metrics: Metrics,
+) -> DashboardView:
+    if revision and review is None:
+        raise HTTPException(422, "Choose a saved review to revise")
+    if review is not None:
+        snapshot = review.snapshot
+        if not revision:
+            return DashboardView(snapshot, review.request, review.proposal, review.diff)
+        if review.status != "pending":
+            raise HTTPException(409, "Rejected reviews are closed")
+
+    prior = review.request.scenario if review is not None else None
+    changes = prior.model_dump() if prior is not None else {}
+    changes["unavailable"] = (leave,) if leave else ()
+    has_changes = any(changes.get(key) for key in ("unavailable", "urgent", "excluded")) or changes.get("budget_points") is not None
+    scenario = Scenario.model_validate(changes) if has_changes else None
+    with metrics.operation("scenario" if scenario is not None else "plan"):
+        try:
+            result = compare_scenario(snapshot, scenario).scenario if scenario is not None else plan_rebalanced(snapshot)
+        except ValueError:
+            raise HTTPException(422, "Choose a team member from this sprint") from None
+    request = ReviewRequest(scenario=scenario) if scenario is not None else ReviewRequest(strategy="rebalanced")
+    return DashboardView(snapshot, request, jsonable_encoder(result, custom_encoder={Decimal: str}), assignee_diff(result))
+
+
+def _workloads(snapshot: Snapshot, assignments: list[dict] | None, scope: Scenario | None) -> tuple[Workload, ...]:
     current: defaultdict[str, Decimal] = defaultdict(Decimal)
     proposed: defaultdict[str, Decimal] = defaultdict(Decimal)
-    assignments = proposed_assignments(result)
-    changes = {item.issue_key: item.proposed_assignee_id for item in assignments or ()}
+    unavailable = set(scope.unavailable) if scope else set()
+    excluded = set(scope.excluded) if scope else set()
+    changes = {item["issue_key"]: item["proposed_assignee_id"] for item in assignments or ()}
     for issue in snapshot.issues:
         if issue.points is None or issue.state == "done":
             continue
@@ -73,13 +100,13 @@ def _workloads(snapshot: Snapshot, result: RebalancedPlan, leave: str | None) ->
         if committed and issue.assignee_id is not None:
             current[issue.assignee_id] += issue.points
         owner = changes.get(issue.key, issue.assignee_id if committed else None)
-        if owner is not None:
+        if owner is not None and issue.key not in excluded:
             proposed[owner] += issue.points
     return tuple(
         Workload(
             name=member.name,
             initials="".join(part[0].upper() for part in member.name.split()[:2]) or "?",
-            available=member.available and member.account_id != leave,
+            available=member.available and member.account_id not in unavailable,
             capacity=member.capacity_points,
             current=current[member.account_id],
             proposed=proposed[member.account_id] if assignments is not None else None,
@@ -88,7 +115,10 @@ def _workloads(snapshot: Snapshot, result: RebalancedPlan, leave: str | None) ->
     )
 
 
-def add_dashboard(app: FastAPI, require_reviewer: Callable[..., Snapshot], metrics: Metrics, *, can_save: bool) -> None:
+def add_dashboard(
+    app: FastAPI, require_reviewer: Callable[..., Snapshot], find_review: Callable[[UUID, int | None], ReviewRun],
+    metrics: Metrics, *, can_save: bool,
+) -> None:
     templates = Environment(loader=FileSystemLoader(WEB / "templates"), autoescape=select_autoescape(("html",)))
     app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
 
@@ -100,24 +130,38 @@ def add_dashboard(app: FastAPI, require_reviewer: Callable[..., Snapshot], metri
     async def workspace(
         snapshot: Annotated[Snapshot, Depends(require_reviewer)],
         leave: Annotated[str | None, Query(max_length=200)] = None,
+        review_id: UUID | None = None,
+        version: Annotated[int | None, Query(ge=1)] = None,
+        revision: bool = False,
     ) -> HTMLResponse:
-        with metrics.operation("plan" if leave is None else "scenario"):
-            result = await to_thread(_select_plan, snapshot, leave)
+        review = await to_thread(find_review, review_id, None) if review_id is not None else None
+        if revision and review is not None and version is not None and review.version != version:
+            raise HTTPException(409, "Review version changed. Open the latest version.")
+        view = await to_thread(_dashboard_view, snapshot, review, leave, revision, metrics)
+        snapshot = view.snapshot
+        proposal = view.proposal.get("scenario", view.proposal)
+        plan = proposal.get("sprint_plan", proposal)
+        moves = proposal.get("reassignments", [])
+        assignments = [*moves, *plan["assignments"]] if plan is not None else None
+        scope = view.request.scenario
         with metrics.operation("readiness"):
             readiness = sprint_readiness(snapshot)
         previous = demo_previous_snapshot() if snapshot.source == "fixture" else None
         standup = await analyze(snapshot, "standup", previous=previous)
         issues = {issue.key: issue for issue in snapshot.issues}
         names = {member.account_id: member.name for member in snapshot.members}
-        selected = proposed_assignments(result)
         committed_points = sum(issue.points for issue in snapshot.issues
                                if issue.state in {"todo", "in_progress"} and issue.points is not None)
+        budget = scope.budget_points if scope is not None and scope.budget_points is not None else snapshot.budget_points
         html = templates.get_template("workspace.html").render(
-            snapshot=snapshot, issues=issues, names=names, leave=leave, can_save=can_save, plan=result.sprint_plan,
-            assignments=selected or (), reassignments={item.issue_key for item in result.reassignments},
-            workloads=_workloads(snapshot, result, leave), signals=readiness.decisions, standup=standup,
+            snapshot=snapshot, issues=issues, names=names, can_save=can_save, plan=plan, review=review, revision=revision,
+            leave=scope.unavailable[0] if scope is not None and len(scope.unavailable) == 1 else None,
+            unavailable=scope.unavailable if scope is not None else (), active_budget=budget,
+            review_request=view.request.model_dump_json(exclude_none=True),
+            assignments=assignments or (), reassignments={item["issue_key"] for item in moves},
+            workloads=_workloads(snapshot, assignments, scope), signals=readiness.decisions, standup=standup,
             committed_points=committed_points, backlog_count=sum(issue.state == "backlog" for issue in snapshot.issues),
-            plan_issue=REVIEW_EXCEPTIONS.get(result.reason), affected=result.affected_issue_keys,
+            plan_issue=REVIEW_EXCEPTIONS.get(proposal.get("reason")), affected=proposal.get("affected_issue_keys", ()),
         )
         return HTMLResponse(html, headers=PAGE_HEADERS)
 
@@ -125,12 +169,20 @@ def add_dashboard(app: FastAPI, require_reviewer: Callable[..., Snapshot], metri
     def export(
         snapshot: Annotated[Snapshot, Depends(require_reviewer)],
         leave: Annotated[str | None, Query(max_length=200)] = None,
+        review_id: UUID | None = None,
+        version: Annotated[int | None, Query(ge=1)] = None,
+        revision: bool = False,
     ) -> JSONResponse:
-        with metrics.operation("plan" if leave is None else "scenario"):
-            result = _select_plan(snapshot, leave)
-        payload = {
-            "dry_run": True, "source": snapshot.source, "snapshot": snapshot,
-            "unavailable": [leave] if leave else [], "proposal": result, "diff": assignee_diff(result),
-        }
+        review = find_review(review_id, version) if review_id is not None else None
+        view = _dashboard_view(snapshot, review, leave, revision, metrics)
+        if review is not None and not revision:
+            payload = {"dry_run": True, "source": review.snapshot.source, **review.model_dump(mode="json")}
+        else:
+            scope = view.request.scenario
+            payload = {
+                "dry_run": True, "source": view.snapshot.source, "snapshot": view.snapshot,
+                "unavailable": scope.unavailable if scope else (), "request": view.request,
+                "proposal": view.proposal, "diff": view.diff,
+            }
         return JSONResponse(jsonable_encoder(payload, custom_encoder={Decimal: str}),
                             headers={"Cache-Control": "no-store"})

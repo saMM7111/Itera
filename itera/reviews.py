@@ -38,6 +38,15 @@ class ReviewRun(SnapshotRecord):
     request: ReviewRequest
     proposal: dict[str, JsonValue]
     diff: tuple[AssigneeDiff, ...] | None
+    status: Literal["pending", "rejected"] = "pending"
+
+
+class ReviewDecision(SnapshotRecord):
+    version: Annotated[int, Field(ge=1)]
+
+
+class ReviewRevision(ReviewDecision):
+    request: ReviewRequest
 
 
 class ReviewEvent(SnapshotRecord):
@@ -53,9 +62,12 @@ def build_review(
     request: ReviewRequest,
     result: SprintPlan | RebalancedPlan | ScenarioComparison,
     proposal: dict[str, JsonValue],
+    *,
+    review_id: UUID | None = None,
+    version: int = 1,
 ) -> ReviewRun:
     selected = result.scenario if isinstance(result, ScenarioComparison) else result
-    return ReviewRun(review_id=uuid4(), version=1, created_at=datetime.now(UTC),
+    return ReviewRun(review_id=review_id or uuid4(), version=version, created_at=datetime.now(UTC),
                      snapshot=snapshot, request=request, proposal=proposal, diff=assignee_diff(selected))
 
 

@@ -50,8 +50,13 @@ async function request(path, options = {}) {
   return response;
 }
 
-function scenarioPath(path, leave) {
-  return leave ? `${path}?${new URLSearchParams({ leave })}` : path;
+function reviewPath(path, { leave, reviewId, version, revision } = {}) {
+  const query = new URLSearchParams();
+  if (leave) query.set("leave", leave);
+  if (reviewId) query.set("review_id", reviewId);
+  if (version) query.set("version", version);
+  if (revision) query.set("revision", "true");
+  return query.size ? `${path}?${query}` : path;
 }
 
 async function run(action) {
@@ -67,8 +72,8 @@ async function run(action) {
   }
 }
 
-async function showWorkspace(leave = "", focus = "#workspace-title") {
-  const response = await request(scenarioPath("/review/workspace", leave));
+async function showWorkspace(options = {}, focus = "#workspace-title") {
+  const response = await request(reviewPath("/review/workspace", options));
   // The authenticated fragment is rendered by Jinja with autoescaping enabled.
   workspace.innerHTML = await response.text();
   login.hidden = true;
@@ -76,6 +81,8 @@ async function showWorkspace(leave = "", focus = "#workspace-title") {
   workspace.hidden = false;
   nav.hidden = false;
   signOut.hidden = false;
+  const location = options.reviewId ? `/?review=${encodeURIComponent(options.reviewId)}` : "/";
+  window.history.replaceState(null, "", location);
   workspace.querySelector(focus)?.focus({ preventScroll: true });
 }
 
@@ -83,7 +90,8 @@ loginForm.addEventListener("submit", (event) => {
   event.preventDefault();
   run(async () => {
     token = document.querySelector("#review-token").value.trim();
-    await showWorkspace();
+    const reviewId = new URLSearchParams(window.location.search).get("review");
+    await showWorkspace({ reviewId });
   });
 });
 
@@ -98,7 +106,8 @@ workspace.addEventListener("submit", (event) => {
   if (event.target.id !== "scenario-form") return;
   event.preventDefault();
   const leave = new FormData(event.target).get("leave");
-  run(() => showWorkspace(leave, leave ? "#scenario-result" : "#leave"));
+  const { reviewId, version } = event.target.dataset;
+  run(() => showWorkspace({ leave, reviewId, version, revision: Boolean(reviewId) }, leave ? "#scenario-result" : "#leave"));
 });
 
 workspace.addEventListener("click", (event) => {
@@ -109,10 +118,12 @@ workspace.addEventListener("click", (event) => {
   }
   const button = event.target.closest("button[data-action]");
   if (!button) return;
-  const { action, leave } = button.dataset;
-  if (action === "reset") run(() => showWorkspace("", "#leave"));
+  const { action, leave, reviewId, version, revision } = button.dataset;
+  if (action === "reset") run(() => showWorkspace({}, "#leave"));
+  if (action === "new") run(() => showWorkspace());
+  if (action === "cancel-revision") run(() => showWorkspace({ reviewId }, "#review-status"));
   if (action === "export") run(async () => {
-    const response = await request(scenarioPath("/review/export", leave));
+    const response = await request(reviewPath("/review/export", { leave, reviewId, version, revision: revision === "true" }));
     const report = await response.text();
     const exportUrl = URL.createObjectURL(new Blob([report], { type: "application/json" }));
     const link = Object.assign(document.createElement("a"), {
@@ -123,15 +134,24 @@ workspace.addEventListener("click", (event) => {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(exportUrl), 1000);
   });
-  if (action === "save") run(async () => {
-    const payload = leave ? { scenario: { unavailable: [leave] } } : { strategy: "rebalanced" };
-    const response = await request("/api/reviews", {
+  if (action === "save" || action === "revise" || action === "reject") run(async () => {
+    let path = "/api/reviews";
+    let payload;
+    if (action === "save") {
+      payload = JSON.parse(button.dataset.request);
+    } else {
+      path += `/${encodeURIComponent(reviewId)}/${action}`;
+      payload = { version: Number(version) };
+      if (action === "revise") payload.request = JSON.parse(button.dataset.request);
+    }
+    const response = await request(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     const review = await response.json();
-    announce(`Saved review version ${review.version}. Review ID ${review.review_id}.`);
+    await showWorkspace({ reviewId: review.review_id }, "#review-status");
+    announce(action === "reject" ? `Rejected review version ${review.version}.` : `Saved review version ${review.version}.`);
   });
 });
 

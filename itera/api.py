@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 import uvicorn
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -31,8 +31,8 @@ from .dashboard import add_dashboard
 from .fixtures import demo_snapshot
 from .planner import plan_greedy, plan_weighted, rank_assignees
 from .rebalance import plan_rebalanced
-from .review_store import ReviewStore, StoreTimeout, StoreUnavailable
-from .reviews import ReviewRequest, ReviewRun, build_review
+from .review_store import ReviewConflict, ReviewNotFound, ReviewStore, StoreTimeout, StoreUnavailable
+from .reviews import ReviewDecision, ReviewRequest, ReviewRevision, ReviewRun, build_review
 from .scenarios import Scenario, compare_scenario
 from .snapshot import Snapshot, SnapshotRecord
 from .telemetry import Metrics, ObserveRequests, configure_logging
@@ -41,6 +41,7 @@ from .telemetry import Metrics, ObserveRequests, configure_logging
 LOGGER = logging.getLogger("itera.api")
 PLANNERS = {"greedy": plan_greedy, "weighted": plan_weighted, "rebalanced": plan_rebalanced}
 DRAIN_TIMEOUT_SECONDS = 10
+SavedVersion = Annotated[int | None, Query(ge=1)]
 
 
 class PlanRequest(SnapshotRecord):
@@ -55,6 +56,17 @@ class ReviewState:
 
 def _json_result(value: object) -> JSONResponse:
     return JSONResponse(jsonable_encoder(value, custom_encoder={Decimal: str}))
+
+
+def _compute_review(
+    snapshot: Snapshot, request: ReviewRequest, *, review_id: UUID | None = None, version: int = 1,
+) -> ReviewRun:
+    if request.scenario is None:
+        result = PLANNERS[request.strategy or "weighted"](snapshot)
+    else:
+        result = compare_scenario(snapshot, request.scenario)
+    proposal = jsonable_encoder(result, custom_encoder={Decimal: str})
+    return build_review(snapshot, request, result, proposal, review_id=review_id, version=version)
 
 
 def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider | None = None) -> FastAPI:
@@ -108,6 +120,14 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
 
     app.add_exception_handler(StoreUnavailable, database_error)
     app.add_exception_handler(StoreTimeout, database_error)
+
+    @app.exception_handler(ReviewNotFound)
+    async def review_not_found(request: Request, error: ReviewNotFound) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=404)
+
+    @app.exception_handler(ReviewConflict)
+    async def review_conflict(request: Request, error: ReviewConflict) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=409)
 
     def require_store() -> ReviewStore:
         if store is None:
@@ -176,31 +196,47 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
         database = require_store()
         try:
             with metrics.operation("create_review"):
-                if request.scenario is None:
-                    result = PLANNERS[request.strategy or "weighted"](snapshot)
-                else:
-                    result = compare_scenario(snapshot, request.scenario)
-                proposal = jsonable_encoder(result, custom_encoder={Decimal: str})
-                record = build_review(snapshot, request, result, proposal)
+                record = _compute_review(snapshot, request)
                 database.insert(record)
         except ValueError:
             raise HTTPException(422, "Invalid review scope") from None
         return JSONResponse(record.model_dump(mode="json"), status_code=201)
 
-    def find_review(review_id: UUID) -> ReviewRun:
-        record = require_store().get(review_id)
+    def find_review(review_id: UUID, version: int | None = None) -> ReviewRun:
+        record = require_store().get(review_id, version)
         if record is None:
-            raise HTTPException(404, "Review not found")
+            raise ReviewNotFound("Review not found")
         return record
 
     @router.get("/reviews/{review_id}", dependencies=[Depends(require_reviewer)])
-    def stored_review(review_id: UUID) -> JSONResponse:
-        return _json_result(find_review(review_id))
+    def stored_review(review_id: UUID, version: SavedVersion = None) -> JSONResponse:
+        return _json_result(find_review(review_id, version))
 
     @router.get("/reviews/{review_id}/diff", dependencies=[Depends(require_reviewer)])
-    def stored_diff(review_id: UUID) -> JSONResponse:
-        record = find_review(review_id)
+    def stored_diff(review_id: UUID, version: SavedVersion = None) -> JSONResponse:
+        record = find_review(review_id, version)
         return _json_result({"review_id": record.review_id, "version": record.version, "diff": record.diff})
+
+    @router.post("/reviews/{review_id}/reject", dependencies=[Depends(require_reviewer)])
+    def reject_review(review_id: UUID, request: ReviewDecision) -> JSONResponse:
+        with metrics.operation("reject_review"):
+            record = require_store().reject(review_id, request.version)
+        return _json_result(record)
+
+    @router.post("/reviews/{review_id}/revise", status_code=201, dependencies=[Depends(require_reviewer)])
+    def revise_review(review_id: UUID, request: ReviewRevision) -> JSONResponse:
+        with metrics.operation("revise_review"):
+            current = find_review(review_id)
+            if current.version != request.version:
+                raise ReviewConflict("Review version changed. Open the latest version.")
+            if current.status != "pending":
+                raise ReviewConflict("Rejected reviews are closed")
+            try:
+                record = _compute_review(current.snapshot, request.request, review_id=review_id, version=current.version + 1)
+            except ValueError:
+                raise HTTPException(422, "Invalid review scope") from None
+            require_store().revise(record)
+        return JSONResponse(record.model_dump(mode="json"), status_code=201)
 
     @router.get("/reviews/{review_id}/audit", dependencies=[Depends(require_reviewer)])
     def stored_audit(review_id: UUID) -> JSONResponse:
@@ -210,7 +246,7 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
         return _json_result({"review_id": review_id, "events": events})
 
     app.include_router(router)
-    add_dashboard(app, require_reviewer, metrics, can_save=store is not None)
+    add_dashboard(app, require_reviewer, find_review, metrics, can_save=store is not None)
     return app
 
 

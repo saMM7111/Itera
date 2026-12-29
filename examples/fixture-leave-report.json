@@ -1,0 +1,67 @@
+{
+  "dry_run": true,
+  "source": "fixture",
+  "project": "ITER",
+  "sprint": "December release",
+  "scenario": {
+    "unavailable": [
+      "asha"
+    ]
+  },
+  "baseline_proposed_points": "22",
+  "scenario_proposed_points": "18",
+  "reassigned_commitments": [
+    "ITER-1",
+    "ITER-2"
+  ],
+  "diff": [
+    {
+      "issue_key": "ITER-1",
+      "before": "asha",
+      "after": "dev",
+      "points": "5"
+    },
+    {
+      "issue_key": "ITER-10",
+      "before": null,
+      "after": "dev",
+      "points": "3"
+    },
+    {
+      "issue_key": "ITER-11",
+      "before": null,
+      "after": "kabir",
+      "points": "3"
+    },
+    {
+      "issue_key": "ITER-12",
+      "before": null,
+      "after": "mina",
+      "points": "2"
+    },
+    {
+      "issue_key": "ITER-13",
+      "before": null,
+      "after": "ira",
+      "points": "2"
+    },
+    {
+      "issue_key": "ITER-17",
+      "before": null,
+      "after": "mina",
+      "points": "5"
+    },
+    {
+      "issue_key": "ITER-18",
+      "before": null,
+      "after": "ira",
+      "points": "3"
+    },
+    {
+      "issue_key": "ITER-2",
+      "before": "asha",
+      "after": "kabir",
+      "points": "5"
+    }
+  ]
+}

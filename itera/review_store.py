@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from uuid import UUID
 
 import psycopg
@@ -21,6 +22,14 @@ class StoreTimeout(TimeoutError):
     pass
 
 
+class ReviewNotFound(ValueError):
+    pass
+
+
+class ReviewConflict(ValueError):
+    pass
+
+
 class ReviewStore:
     def __init__(self, config: DatabaseConfig, metrics: Metrics) -> None:
         self.config = config
@@ -35,6 +44,7 @@ class ReviewStore:
                     user=self.config.user, password=self.config.password.get_secret_value(),
                     connect_timeout=3, options="-c statement_timeout=1500",
                 ) as connection:
+                    connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
                     yield connection
             except (psycopg.errors.QueryCanceled, psycopg.errors.ConnectionTimeout):
                 raise StoreTimeout("Review database operation timed out") from None
@@ -62,23 +72,65 @@ class ReviewStore:
 
     def insert(self, run: ReviewRun) -> None:
         with self._connection("create_review") as connection:
-            connection.execute(
-                "INSERT INTO public.itera_review_run (review_id, version, created_at, payload) VALUES (%s, %s, %s, %s)",
-                (run.review_id, run.version, run.created_at, Jsonb(run.model_dump(mode="json"))),
-            )
-            connection.execute(
-                "INSERT INTO public.itera_review_event (review_id, version, sequence, action, actor, created_at) "
-                "VALUES (%s, %s, 1, 'review_created', 'local_reviewer', %s)",
-                (run.review_id, run.version, run.created_at),
-            )
+            self._append_version(connection, run, "review_created")
 
-    def get(self, review_id: UUID) -> ReviewRun | None:
+    def get(self, review_id: UUID, version: int | None = None) -> ReviewRun | None:
         with self._connection("read_review") as connection:
-            row = connection.execute(
-                "SELECT payload FROM public.itera_review_run WHERE review_id = %s ORDER BY version DESC LIMIT 1",
-                (review_id,),
-            ).fetchone()
-            return ReviewRun.model_validate(row[0]) if row is not None else None
+            return self._get(connection, review_id, version)
+
+    def revise(self, run: ReviewRun) -> None:
+        with self._connection("revise_review") as connection:
+            current = self._lock_version(connection, run.review_id, run.version - 1)
+            if current.status != "pending":
+                raise ReviewConflict("Rejected reviews are closed")
+            self._append_version(connection, run, "review_revised")
+
+    def reject(self, review_id: UUID, version: int) -> ReviewRun:
+        with self._connection("reject_review") as connection:
+            current = self._lock_version(connection, review_id, version)
+            if current.status == "rejected":
+                return current
+            self._append_event(connection, current, "review_rejected", datetime.now(UTC))
+            return current.model_copy(update={"status": "rejected"})
+
+    def _lock_version(self, connection: psycopg.Connection, review_id: UUID, version: int) -> ReviewRun:
+        # All transitions take the same transaction lock before checking the current version.
+        connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(review_id),))
+        current = self._get(connection, review_id)
+        if current is None:
+            raise ReviewNotFound("Review not found")
+        if current.version != version:
+            raise ReviewConflict("Review version changed. Open the latest version.")
+        return current
+
+    @staticmethod
+    def _get(connection: psycopg.Connection, review_id: UUID, version: int | None = None) -> ReviewRun | None:
+        row = connection.execute(
+            "SELECT run.payload, EXISTS (SELECT 1 FROM public.itera_review_event AS event "
+            "WHERE event.review_id = run.review_id AND event.version = run.version AND event.action = 'review_rejected') "
+            "FROM public.itera_review_run AS run WHERE run.review_id = %s "
+            "AND (%s::integer IS NULL OR run.version = %s) ORDER BY run.version DESC LIMIT 1",
+            (review_id, version, version),
+        ).fetchone()
+        if row is None:
+            return None
+        return ReviewRun.model_validate({**row[0], "status": "rejected" if row[1] else "pending"})
+
+    def _append_version(self, connection: psycopg.Connection, run: ReviewRun, action: str) -> None:
+        connection.execute(
+            "INSERT INTO public.itera_review_run (review_id, version, created_at, payload) VALUES (%s, %s, %s, %s)",
+            (run.review_id, run.version, run.created_at, Jsonb(run.model_dump(mode="json"))),
+        )
+        self._append_event(connection, run, action, run.created_at)
+
+    @staticmethod
+    def _append_event(connection: psycopg.Connection, run: ReviewRun, action: str, at: datetime) -> None:
+        connection.execute(
+            "INSERT INTO public.itera_review_event (review_id, version, sequence, action, actor, created_at) "
+            "SELECT %s, %s, COALESCE(MAX(sequence), 0) + 1, %s, 'local_reviewer', %s "
+            "FROM public.itera_review_event WHERE review_id = %s AND version = %s",
+            (run.review_id, run.version, action, at, run.review_id, run.version),
+        )
 
     def audit(self, review_id: UUID) -> tuple[ReviewEvent, ...]:
         with self._connection("read_audit") as connection:

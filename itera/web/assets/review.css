@@ -59,6 +59,8 @@ h2 { font-size: 1.12rem; line-height: 1.28; letter-spacing: -.025em; font-weight
 .primary:hover { background: var(--accent-hover); }
 .secondary { color: #3d315d; background: var(--paper); border-color: #dcd4ec; }
 .secondary:hover { background: #f3effe; }
+.danger { color: #8f3040; border-color: #eacdd3; }
+.danger:hover { background: #fff0f3; }
 .text-button { color: var(--accent); border: 0; background: transparent; font-size: .84rem; padding: .45rem .15rem; text-decoration: underline; text-underline-offset: .18em; }
 
 .summary-grid { margin: 0 0 1.1rem; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: .85rem; }

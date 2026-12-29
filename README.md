@@ -92,7 +92,9 @@ $env:ITERA_REVIEW_TOKEN = uv run --locked python -c 'import secrets; print(secre
 uv run --locked python -m itera.api
 ```
 
-Open [the local workspace](http://127.0.0.1:8000/) and enter the bearer token from the shell that started Itera. Compare team workload, simulate leave, inspect ranked alternatives, and follow evidence links to captured issues. Export the current preview as JSON with **Export dry run**. If PostgreSQL is configured, **Save review** records the current proposal and its version.
+Open [the local workspace](http://127.0.0.1:8000/) and enter the bearer token from the shell that started Itera. Compare team workload, simulate leave, inspect ranked alternatives, and follow evidence links to captured issues. Export the current preview as JSON with **Export dry run**. The [sample dry-run report](examples/fixture-leave-report.json) shows the proposal when Asha is unavailable.
+
+With PostgreSQL configured, **Save review** records the exact proposal and opens a bookmarkable review URL. On an open review, choose **Preview revision** and **Save revision** to create a new version. **Reject review** closes the current version and records a decision. A saved review can export its original diff after a restart. Use **New preview** to start fresh after rejection.
 
 Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthetic sprint on loopback. Plan and scenario previews are computed in memory. Enable PostgreSQL to save review versions and their audit history. The service has no Jira write route.
 
@@ -104,9 +106,11 @@ Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthet
 | `GET /api/assignees/ITER-9` | Issue key | Ranked candidates and exclusions |
 | `GET /api/readiness` | None | Decisions that need review |
 | `POST /api/reviews` | `{"strategy":"weighted"}` or `{"scenario":{"unavailable":["asha"]}}` | Saved version, input snapshot, proposal, and exact assignee diff |
-| `GET /api/reviews/{review_id}` | Review UUID | Latest saved version |
-| `GET /api/reviews/{review_id}/diff` | Review UUID | Exact assignee diff and version |
+| `GET /api/reviews/{review_id}` | Review UUID with optional `?version=1` | Exact saved version and status |
+| `GET /api/reviews/{review_id}/diff` | Review UUID with optional `?version=1` | Exact assignee diff and version |
 | `GET /api/reviews/{review_id}/audit` | Review UUID | Audit events in version and sequence order |
+| `POST /api/reviews/{review_id}/revise` | Expected `version` and new `request` | New pending version with its own diff |
+| `POST /api/reviews/{review_id}/reject` | Expected `version` | Rejected version and audit event |
 
 The startup, readiness, and liveness probes are `/health/startup`, `/health/ready`, and `/health/live`. Ready also checks PostgreSQL when configured. `/metrics` exposes Prometheus data. These monitoring routes use no bearer token and are excluded from business HTTP metrics and routine access logs. Business requests emit JSON logs with a request ID and an OpenTelemetry trace ID. The local service has no remote trace exporter.
 
@@ -127,7 +131,7 @@ docker compose run --rm migrate update
 uv run --locked python -m itera.api
 ```
 
-Liquibase owns table and grant changes. The container bootstrap provisions the runtime login. That login can read and append review records. The migration owner has schema privileges. Restarting the service preserves the saved snapshot and diff. Fix schema issues with a follow-up changeset to preserve review history.
+Liquibase owns table and grant changes. The container bootstrap provisions the runtime login. That login can read and append review records. The migration owner has schema privileges. Restarting the service preserves the saved snapshot and diff. Revisions and rejections serialize on the review ID. A stale request gets HTTP `409`. Repeating a rejection of the same current version returns the existing decision. Fix schema issues with a follow-up changeset to preserve review history.
 
 ### Runtime settings
 
@@ -166,4 +170,4 @@ Itera maintainers own these local metrics. The HTTP middleware records method, c
 | `application_dependency_request_duration_seconds` | Histogram in seconds | `dependency`, `operation`, `outcome`. PostgreSQL operation latency |
 | `application_draining` | Gauge 0 or 1 | None. Uvicorn drain state |
 
-Application operations are `plan`, `scenario`, `readiness`, `rank_assignees`, and `create_review`. The `postgres` dependency uses `verify_schema`, `readiness`, `create_review`, `read_review`, and `read_audit`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.
+Application operations are `plan`, `scenario`, `readiness`, `rank_assignees`, `create_review`, `revise_review`, and `reject_review`. The `postgres` dependency uses `verify_schema`, `readiness`, `create_review`, `read_review`, `read_audit`, `revise_review`, and `reject_review`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.

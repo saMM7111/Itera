@@ -5,18 +5,25 @@
 
 <section id="overview" class="heading" aria-labelledby="workspace-title">
   <div>
-    <div class="source-row"><span class="badge source"><span class="status-dot"></span>{{ snapshot.source | capitalize }} data</span><span class="badge dry-run">Dry run</span></div>
+    <div class="source-row"><span class="badge source"><span class="status-dot"></span>{{ snapshot.source | capitalize }} data</span><span class="badge dry-run">Dry run</span>
+      {% if review and not revision %}<span class="badge subtle">Saved snapshot</span>{% endif %}
+      {% if review %}<span class="badge {{ 'warning' if review.status == 'rejected' else 'subtle' }}" id="review-status" tabindex="-1">{% if revision %}Revision of version {{ review.version }}{% else %}Version {{ review.version }} · {{ review.status | capitalize }}{% endif %}</span>{% endif %}
+    </div>
     <h1 id="workspace-title" tabindex="-1">Sprint review</h1>
     <p class="subtitle">{{ snapshot.sprint_name }} <span aria-hidden="true">·</span> {{ snapshot.project_key }} <span aria-hidden="true">·</span> {{ snapshot.captured_at.strftime('%d %b %Y') }}</p>
   </div>
   <div class="heading-actions">
-    <button type="button" class="button secondary" data-action="export" data-leave="{{ leave or '' }}">Export dry run</button>
-    {% if can_save and plan %}<button type="button" class="button primary" data-action="save" data-leave="{{ leave or '' }}">Save review</button>{% endif %}
+    <button type="button" class="button secondary" data-action="export" data-leave="{{ leave or '' }}"{% if review %} data-review-id="{{ review.review_id }}" data-version="{{ review.version }}" data-revision="{{ 'true' if revision else 'false' }}"{% endif %}>Export dry run</button>
+    {% if not review and can_save and plan %}<button type="button" class="button primary" data-action="save" data-request="{{ review_request }}">Save review</button>{% endif %}
+    {% if revision and plan %}<button type="button" class="button primary" data-action="revise" data-request="{{ review_request }}" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Save revision</button>{% endif %}
+    {% if revision %}<button type="button" class="button secondary" data-action="cancel-revision" data-review-id="{{ review.review_id }}">Cancel revision</button>{% endif %}
+    {% if review and not revision and review.status == 'pending' %}<button type="button" class="button secondary danger" data-action="reject" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Reject review</button>{% endif %}
+    {% if review and not revision %}<button type="button" class="button secondary" data-action="new">New preview</button>{% endif %}
   </div>
 </section>
 
 <dl class="summary-grid" aria-label="Sprint totals">
-  <div><dt>Sprint budget</dt><dd>{{ snapshot.budget_points }} <small>pts</small></dd></div>
+  <div><dt>Sprint budget</dt><dd>{{ active_budget }} <small>pts</small></dd></div>
   <div><dt>Committed work</dt><dd>{{ committed_points }} <small>pts</small></dd></div>
   <div><dt>Proposed work</dt><dd>{% if plan %}{{ plan.proposed_points }} <small>pts</small>{% else %}Unavailable{% endif %}</dd></div>
   <div><dt>Backlog</dt><dd>{{ backlog_count }} <small>issues</small></dd></div>
@@ -41,19 +48,20 @@
   </section>
 
   <aside class="review-aside" aria-label="Scenario and sprint context">
-    <section class="panel scenario" aria-labelledby="scenario-title">
+    {% if not review or review.status == 'pending' %}<section class="panel scenario" aria-labelledby="scenario-title">
       <header class="panel-header"><div><h2 id="scenario-title">What-if scenario</h2><p>Compare the plan if someone is unavailable.</p></div><span class="scenario-mark" aria-hidden="true">↗</span></header>
-      <form id="scenario-form">
+      <form id="scenario-form"{% if review %} data-review-id="{{ review.review_id }}" data-version="{{ review.version }}"{% endif %}>
         <label for="leave">Unavailable team member</label>
         <select name="leave" id="leave">
           <option value="">Use current availability</option>
           {% for member in snapshot.members if member.available %}<option value="{{ member.account_id }}"{% if leave == member.account_id %} selected{% endif %}>{{ member.name }}</option>{% endfor %}
         </select>
-        <button class="button primary" type="submit">Compare scenario</button>
-        {% if leave %}<button class="text-button" type="button" data-action="reset">Reset scenario</button>{% endif %}
+        <button class="button primary" type="submit">{{ 'Preview revision' if review else 'Compare scenario' }}</button>
+        {% if leave and not review %}<button class="text-button" type="button" data-action="reset">Reset scenario</button>{% endif %}
       </form>
-      {% if leave %}<div class="inline-state" id="scenario-result" tabindex="-1"><span class="status-dot"></span>{{ owner(leave) }} is unavailable in this preview.</div>{% endif %}
-    </section>
+      {% if leave %}<div class="inline-state" id="scenario-result" tabindex="-1"><span class="status-dot"></span>{{ owner(leave) }} is unavailable in this {{ 'proposal' if review and not revision else 'preview' }}.</div>{% endif %}
+      {% if unavailable | length > 1 %}<div class="inline-state"><span class="status-dot"></span>{% for account in unavailable %}{{ owner(account) }}{% if not loop.last %}, {% endif %}{% endfor %} are unavailable in this proposal.</div>{% endif %}
+    </section>{% endif %}
 
     <section class="panel signals" id="signals" aria-labelledby="signals-title">
       <header class="panel-header"><div><h2 id="signals-title">Sprint signals</h2><p>Decisions in the captured sprint</p></div><span class="badge warning">{{ signals | length }}</span></header>
@@ -87,9 +95,9 @@
             <th scope="row">{{ issue_link(item.issue_key) }}<span class="issue-summary">{{ issues[item.issue_key].summary }}</span></th>
             <td class="muted">{{ owner(item.current_assignee_id) }}</td><td><strong>{{ owner(item.proposed_assignee_id) }}</strong></td><td class="points-col">{{ item.points }}</td>
             <td>{% if item.issue_key in reassignments %}<span class="badge change">Reassignment</span><small class="review-detail">{{ item.reason | replace('_', ' ') | capitalize }}</small>
-                {% else %}<details class="ranking"><summary>Ranked option</summary><p>Score {{ '%.2f' | format(item.ranking.score) }}</p>
+                {% elif item.ranking is defined %}<details class="ranking"><summary>Ranked option</summary><p>Score {{ '%.2f' | format(item.ranking.score | float) }}</p>
                   {% if item.alternative %}<p>{{ owner(item.alternative.account_id) }} · {{ item.alternative.reason | replace('_', ' ') }}</p>{% endif %}
-                </details>{% endif %}</td>
+                </details>{% else %}<span class="muted">Greedy selection</span>{% endif %}</td>
           </tr>
         {% endfor %}
         </tbody>
