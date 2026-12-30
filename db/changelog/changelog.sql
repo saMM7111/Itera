@@ -21,3 +21,21 @@ CREATE TABLE public.itera_review_event (
 );
 
 GRANT SELECT, INSERT ON public.itera_review_run, public.itera_review_event TO itera_app;
+
+--changeset itera:002-review-authorization dbms:postgresql
+CREATE TABLE public.itera_review_authorization (
+    review_id uuid NOT NULL,
+    version integer NOT NULL,
+    authorization_id uuid NOT NULL UNIQUE,
+    claims jsonb NOT NULL CHECK (jsonb_typeof(claims) = 'object'),
+    PRIMARY KEY (review_id, version),
+    FOREIGN KEY (review_id, version) REFERENCES public.itera_review_run (review_id, version)
+);
+
+CREATE TABLE public.itera_fixture_execution (
+    authorization_id uuid PRIMARY KEY REFERENCES public.itera_review_authorization (authorization_id),
+    completed_at timestamp with time zone NOT NULL,
+    snapshot jsonb NOT NULL CHECK (jsonb_typeof(snapshot) = 'object')
+);
+
+GRANT SELECT, INSERT ON public.itera_review_authorization, public.itera_fixture_execution TO itera_app;

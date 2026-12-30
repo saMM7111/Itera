@@ -113,6 +113,9 @@ Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthet
 | `GET /api/reviews/{review_id}/audit` | Review UUID | Audit events in version and sequence order |
 | `POST /api/reviews/{review_id}/revise` | Expected `version` and new `request` | New pending version with its own diff |
 | `POST /api/reviews/{review_id}/reject` | Expected `version` | Rejected version and audit event |
+| `POST /api/reviews/{review_id}/approve` | Expected `version` | Signed authorization for that exact fixture review |
+| `POST /api/reviews/{review_id}/apply` | Expected `version`, `authorization`, and optional `dry_run` | Verified diff by default, or recorded fixture execution when enabled |
+| `GET /api/reviews/{review_id}/execution` | Review UUID with optional `?version=1` | Stored fixture result and completion time |
 
 The startup, readiness, and liveness probes are `/health/startup`, `/health/ready`, and `/health/live`. Ready also checks PostgreSQL when configured. `/metrics` exposes Prometheus data. These monitoring routes use no bearer token and are excluded from business HTTP metrics and routine access logs. Business requests emit JSON logs with a request ID and an OpenTelemetry trace ID. The local service has no remote trace exporter.
 
@@ -135,6 +138,20 @@ docker compose run --rm migrate update
 
 Liquibase owns table and grant changes. The container bootstrap provisions the runtime login. That login can read and append review records. The migration owner has schema privileges. Restarting the service preserves the saved snapshot and diff. Revisions and rejections serialize on the review ID. A stale request gets HTTP `409`. Repeating a rejection of the same current version returns the existing decision. Fix schema issues with a follow-up changeset to preserve review history.
 
+### Verify approval with the fixture sprint
+
+With saved reviews configured, set a separate signing secret in the launcher shell. Set the execution flag to enable recording of simulated results.
+
+```powershell
+$env:ITERA_APPROVAL_SECRET = uv run --locked python -c 'import secrets; print(secrets.token_urlsafe(32))'
+$env:ITERA_FIXTURE_APPLY_ENABLED = 'true'
+.\Start-Itera.ps1 -CopyReviewToken
+```
+
+Save and inspect a proposal with assignment changes, then choose **Approve review**. Approval binds the authenticated local reviewer to the saved version, project, snapshot, and exact diff. The authorization expires after five minutes. Save a new version to approve again after expiry. Revising or rejecting an approved version withdraws its authorization.
+
+Use **Simulate apply** to record the synthetic outcome in PostgreSQL. The **Simulated** status confirms completion. The approval and result appear in the audit history, and the execution endpoint returns the resulting fixture snapshot. Itera keeps the captured sprint as the source for future previews. Approval allows one recorded execution per version. For API callers, `/apply` defaults to verifying the diff. Recording a result requires `"dry_run": false` and the execution flag.
+
 ### Runtime settings
 
 All settings are read at startup and require a restart to change. Non-sensitive values come from the process environment. Inject the bearer token from the local secret store when keeping it across sessions.
@@ -146,6 +163,8 @@ All settings are read at startup and require a restart to change. Non-sensitive 
 | `APP_HOST` | `127.0.0.1` or `::1` | `127.0.0.1` | Non-sensitive. Uvicorn listener |
 | `APP_PORT` | Integer from 1 to 65535 | `8000` | Non-sensitive. Uvicorn listener |
 | `ITERA_REVIEW_TOKEN` | 32 to 128 URL-safe characters | Required | Secret. Reviewer authentication |
+| `ITERA_APPROVAL_SECRET` | 32 to 128 URL-safe characters, distinct from the reviewer token | Unset | Secret. Signs fixture review authorizations with PostgreSQL configured |
+| `ITERA_FIXTURE_APPLY_ENABLED` | `true` or `false` | `false` | Non-sensitive. Enables recording a simulated result with approval configured |
 | `ITERA_BUILD_VERSION` | Release identifier up to 40 characters | `dev` | Non-sensitive. Build metric and trace resource |
 | `ITERA_BUILD_COMMIT` | 7 to 40 lowercase hexadecimal characters or `unknown` | `unknown` | Non-sensitive. Build metric |
 | `DB_HOST` | Hostname or IP address | Required when enabling history | Non-sensitive. PostgreSQL client |
@@ -172,4 +191,4 @@ Itera maintainers own these local metrics. The HTTP middleware records method, c
 | `application_dependency_request_duration_seconds` | Histogram in seconds | `dependency`, `operation`, `outcome`. PostgreSQL operation latency |
 | `application_draining` | Gauge 0 or 1 | None. Uvicorn drain state |
 
-Application operations are `plan`, `scenario`, `readiness`, `rank_assignees`, `create_review`, `revise_review`, and `reject_review`. The `postgres` dependency uses `verify_schema`, `readiness`, `create_review`, `read_review`, `read_audit`, `revise_review`, and `reject_review`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.
+Application operations are `plan`, `scenario`, `readiness`, `rank_assignees`, `create_review`, `revise_review`, `reject_review`, `approve_review`, and `fixture_apply`. The `postgres` dependency uses `verify_schema`, `readiness`, `create_review`, `read_review`, `read_audit`, `revise_review`, `reject_review`, `approve_review`, `read_authorization`, `fixture_apply`, and `read_execution`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.

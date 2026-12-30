@@ -24,9 +24,13 @@ LOGGER = logging.getLogger("itera.http")
 MONITOR_PATHS = frozenset({"/metrics", "/health/startup", "/health/ready", "/health/live", "/health"})
 HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"})
 HTTP_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 7.5, 10)
-Operation = Literal["plan", "scenario", "readiness", "rank_assignees", "create_review", "revise_review", "reject_review"]
+Operation = Literal[
+    "plan", "scenario", "readiness", "rank_assignees", "create_review", "revise_review", "reject_review",
+    "approve_review", "fixture_apply",
+]
 DatabaseOperation = Literal[
     "verify_schema", "readiness", "create_review", "read_review", "read_audit", "revise_review", "reject_review",
+    "approve_review", "read_authorization", "fixture_apply", "read_execution",
 ]
 
 

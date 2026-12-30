@@ -9,8 +9,12 @@ import psycopg
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
+from .approvals import (
+    ApprovalGrant, AuthorizationRejected, check_binding, create_grant, simulate_fixture, verify_fixture,
+)
 from .config import DatabaseConfig
 from .reviews import ReviewEvent, ReviewRun
+from .snapshot import Snapshot
 from .telemetry import DatabaseOperation, Metrics
 
 
@@ -70,6 +74,17 @@ class ReviewStore:
             return False
         return True
 
+    def check_approval_schema(self) -> None:
+        with self._connection("verify_schema") as connection:
+            connection.execute("SELECT authorization_id, claims FROM public.itera_review_authorization LIMIT 0")
+            connection.execute("SELECT authorization_id, snapshot FROM public.itera_fixture_execution LIMIT 0")
+            grants = connection.execute(
+                "SELECT has_table_privilege('public.itera_review_authorization', 'INSERT') "
+                "AND has_table_privilege('public.itera_fixture_execution', 'INSERT')"
+            ).fetchone()
+            if not grants or not grants[0]:
+                raise StoreUnavailable("Review approval tables unavailable")
+
     def insert(self, run: ReviewRun) -> None:
         with self._connection("create_review") as connection:
             self._append_version(connection, run, "review_created")
@@ -81,8 +96,8 @@ class ReviewStore:
     def revise(self, run: ReviewRun) -> None:
         with self._connection("revise_review") as connection:
             current = self._lock_version(connection, run.review_id, run.version - 1)
-            if current.status != "pending":
-                raise ReviewConflict("Rejected reviews are closed")
+            if current.status not in {"pending", "approved"}:
+                raise ReviewConflict("This review is closed")
             self._append_version(connection, run, "review_revised")
 
     def reject(self, review_id: UUID, version: int) -> ReviewRun:
@@ -90,8 +105,79 @@ class ReviewStore:
             current = self._lock_version(connection, review_id, version)
             if current.status == "rejected":
                 return current
+            if current.status == "simulated":
+                raise ReviewConflict("This review already has a recorded execution")
             self._append_event(connection, current, "review_rejected", datetime.now(UTC))
             return current.model_copy(update={"status": "rejected"})
+
+    def approve(self, review_id: UUID, version: int) -> ApprovalGrant:
+        with self._connection("approve_review") as connection:
+            current = self._lock_version(connection, review_id, version)
+            if current.status not in {"pending", "approved"}:
+                raise ReviewConflict("This review is closed")
+            if current.snapshot.source != "fixture" or not current.diff:
+                raise AuthorizationRejected("Approval requires fixture assignment changes")
+            existing = self._authorization(connection, current)
+            if existing is not None:
+                check_binding(existing, current)
+                return existing
+            grant = create_grant(current)
+            connection.execute(
+                "INSERT INTO public.itera_review_authorization (review_id, version, authorization_id, claims) "
+                "VALUES (%s, %s, %s, %s)",
+                (review_id, version, grant.authorization_id, Jsonb(grant.model_dump(mode="json"))),
+            )
+            self._append_event(connection, current, "review_approved", datetime.now(UTC))
+            return grant
+
+    def authorized_preview(self, grant: ApprovalGrant, snapshot: Snapshot) -> ReviewRun:
+        with self._connection("read_authorization") as connection:
+            current = self._get(connection, grant.review_id)
+            if current is None:
+                raise ReviewNotFound("Review not found")
+            self._verify_authorization(connection, current, grant)
+            verify_fixture(current, snapshot)
+            return current
+
+    def execute_fixture(self, grant: ApprovalGrant, snapshot: Snapshot) -> Snapshot:
+        with self._connection("fixture_apply") as connection:
+            current = self._lock_version(connection, grant.review_id, grant.version)
+            self._verify_authorization(connection, current, grant)
+            diff = verify_fixture(current, snapshot)
+            completed_at = datetime.now(UTC)
+            updated = simulate_fixture(snapshot, diff, completed_at)
+            stored = connection.execute(
+                "INSERT INTO public.itera_fixture_execution (authorization_id, completed_at, snapshot) "
+                "VALUES (%s, %s, %s) RETURNING snapshot",
+                (grant.authorization_id, completed_at, Jsonb(updated.model_dump(mode="json"))),
+            ).fetchone()
+            if stored is None:
+                raise StoreUnavailable("Fixture execution could not be read back")
+            self._append_event(connection, current, "fixture_applied", completed_at)
+            return Snapshot.model_validate(stored[0])
+
+    def fixture_execution(self, run: ReviewRun) -> tuple[datetime, Snapshot] | None:
+        with self._connection("read_execution") as connection:
+            row = connection.execute(
+                "SELECT execution.completed_at, execution.snapshot FROM public.itera_fixture_execution AS execution "
+                "JOIN public.itera_review_authorization AS approval USING (authorization_id) "
+                "WHERE approval.review_id = %s AND approval.version = %s",
+                (run.review_id, run.version),
+            ).fetchone()
+            return (row[0], Snapshot.model_validate(row[1])) if row is not None else None
+
+    def _verify_authorization(self, connection: psycopg.Connection, current: ReviewRun, grant: ApprovalGrant) -> None:
+        check_binding(grant, current)
+        if current.status != "approved" or self._authorization(connection, current) != grant:
+            raise ReviewConflict("Approval is no longer available for this review version")
+
+    @staticmethod
+    def _authorization(connection: psycopg.Connection, current: ReviewRun) -> ApprovalGrant | None:
+        row = connection.execute(
+            "SELECT claims FROM public.itera_review_authorization WHERE review_id = %s AND version = %s",
+            (current.review_id, current.version),
+        ).fetchone()
+        return ApprovalGrant.model_validate(row[0]) if row is not None else None
 
     def _lock_version(self, connection: psycopg.Connection, review_id: UUID, version: int) -> ReviewRun:
         # All transitions take the same transaction lock before checking the current version.
@@ -106,15 +192,17 @@ class ReviewStore:
     @staticmethod
     def _get(connection: psycopg.Connection, review_id: UUID, version: int | None = None) -> ReviewRun | None:
         row = connection.execute(
-            "SELECT run.payload, EXISTS (SELECT 1 FROM public.itera_review_event AS event "
-            "WHERE event.review_id = run.review_id AND event.version = run.version AND event.action = 'review_rejected') "
+            "SELECT run.payload, (SELECT event.action FROM public.itera_review_event AS event "
+            "WHERE event.review_id = run.review_id AND event.version = run.version "
+            "ORDER BY event.sequence DESC LIMIT 1) "
             "FROM public.itera_review_run AS run WHERE run.review_id = %s "
             "AND (%s::integer IS NULL OR run.version = %s) ORDER BY run.version DESC LIMIT 1",
             (review_id, version, version),
         ).fetchone()
         if row is None:
             return None
-        return ReviewRun.model_validate({**row[0], "status": "rejected" if row[1] else "pending"})
+        statuses = {"review_rejected": "rejected", "review_approved": "approved", "fixture_applied": "simulated"}
+        return ReviewRun.model_validate({**row[0], "status": statuses.get(row[1], "pending")})
 
     def _append_version(self, connection: psycopg.Connection, run: ReviewRun, action: str) -> None:
         connection.execute(

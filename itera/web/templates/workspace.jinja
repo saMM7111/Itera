@@ -17,7 +17,9 @@
     {% if not review and can_save and plan %}<button type="button" class="button primary" data-action="save" data-request="{{ review_request }}">Save review</button>{% endif %}
     {% if revision and plan %}<button type="button" class="button primary" data-action="revise" data-request="{{ review_request }}" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Save revision</button>{% endif %}
     {% if revision %}<button type="button" class="button secondary" data-action="cancel-revision" data-review-id="{{ review.review_id }}">Cancel revision</button>{% endif %}
-    {% if review and not revision and review.status == 'pending' %}<button type="button" class="button secondary danger" data-action="reject" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Reject review</button>{% endif %}
+    {% if review and not revision and review.status == 'pending' and review.diff and approvals_enabled and snapshot.source == 'fixture' %}<button type="button" class="button primary" data-action="approve" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Approve review</button>{% endif %}
+    {% if review and not revision and review.status == 'approved' and fixture_apply_enabled and snapshot.source == 'fixture' %}<button type="button" class="button primary" data-action="simulate" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Simulate apply</button>{% endif %}
+    {% if review and not revision and review.status in ('pending', 'approved') %}<button type="button" class="button secondary danger" data-action="reject" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Reject review</button>{% endif %}
     {% if review and not revision %}<button type="button" class="button secondary" data-action="new">New preview</button>{% endif %}
   </div>
 </section>
@@ -48,7 +50,7 @@
   </section>
 
   <aside class="review-aside" aria-label="Scenario and sprint context">
-    {% if not review or review.status == 'pending' %}<section class="panel scenario" aria-labelledby="scenario-title">
+    {% if not review or review.status in ('pending', 'approved') %}<section class="panel scenario" aria-labelledby="scenario-title">
       <header class="panel-header"><div><h2 id="scenario-title">What-if scenario</h2><p>Compare the plan if someone is unavailable.</p></div><span class="scenario-mark" aria-hidden="true">↗</span></header>
       <form id="scenario-form"{% if review %} data-review-id="{{ review.review_id }}" data-version="{{ review.version }}"{% endif %}>
         <label for="leave">Unavailable team member</label>

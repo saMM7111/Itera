@@ -3,9 +3,9 @@
 import os
 import re
 from collections.abc import Mapping
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
 
 class ConfigError(ValueError):
@@ -37,6 +37,8 @@ class AppConfig(BaseModel):
     host: Literal["127.0.0.1", "::1"] = Field("127.0.0.1", alias="APP_HOST")
     port: Annotated[int, Field(ge=1, le=65_535)] = Field(8000, alias="APP_PORT")
     review_token: SecretStr = Field(alias="ITERA_REVIEW_TOKEN")
+    approval_secret: SecretStr | None = Field(None, alias="ITERA_APPROVAL_SECRET")
+    fixture_apply_enabled: bool = Field(False, alias="ITERA_FIXTURE_APPLY_ENABLED")
     build_version: Annotated[str, Field(pattern=r"^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$")] = Field(
         "dev", alias="ITERA_BUILD_VERSION",
     )
@@ -45,12 +47,20 @@ class AppConfig(BaseModel):
     )
     database: DatabaseConfig | None = None
 
-    @field_validator("review_token")
+    @field_validator("review_token", "approval_secret")
     @classmethod
-    def validate_review_token(cls, token: SecretStr) -> SecretStr:
-        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token.get_secret_value()):
-            raise ValueError("Review token must contain 32 to 128 URL-safe characters")
+    def validate_token(cls, token: SecretStr | None) -> SecretStr | None:
+        if token is not None and not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token.get_secret_value()):
+            raise ValueError("Use 32 to 128 URL-safe characters")
         return token
+
+    @model_validator(mode="after")
+    def validate_approval_settings(self) -> Self:
+        if self.approval_secret is not None and (self.database is None or self.approval_secret == self.review_token):
+            raise ValueError("ITERA_APPROVAL_SECRET requires PostgreSQL and a separate secret")
+        if self.fixture_apply_enabled and self.approval_secret is None:
+            raise ValueError("ITERA_FIXTURE_APPLY_ENABLED requires ITERA_APPROVAL_SECRET")
+        return self
 
     @classmethod
     def load(cls, environment: Mapping[str, str] | None = None) -> "AppConfig":
@@ -63,5 +73,7 @@ class AppConfig(BaseModel):
             database = DatabaseConfig.model_validate(db_settings) if db_settings else None
             return cls.model_validate({**settings, "database": database})
         except ValidationError as error:
-            invalid = ", ".join(sorted({str(item["loc"][0]) for item in error.errors(include_input=False)}))
+            invalid = ", ".join(sorted({
+                str(item["loc"][0]) if item["loc"] else "approval settings" for item in error.errors(include_input=False)
+            }))
             raise ConfigError(f"Missing or invalid runtime settings ({invalid})") from None

@@ -70,8 +70,8 @@ def _dashboard_view(
         snapshot = review.snapshot
         if not revision:
             return DashboardView(snapshot, review.request, review.proposal, review.diff)
-        if review.status != "pending":
-            raise HTTPException(409, "Rejected reviews are closed")
+        if review.status not in {"pending", "approved"}:
+            raise HTTPException(409, "This review is closed")
 
     prior = review.request.scenario if review is not None else None
     changes = prior.model_dump() if prior is not None else {}
@@ -117,7 +117,7 @@ def _workloads(snapshot: Snapshot, assignments: list[dict] | None, scope: Scenar
 
 def add_dashboard(
     app: FastAPI, require_reviewer: Callable[..., Snapshot], find_review: Callable[[UUID, int | None], ReviewRun],
-    metrics: Metrics, *, can_save: bool,
+    metrics: Metrics, *, can_save: bool, approvals_enabled: bool, fixture_apply_enabled: bool,
 ) -> None:
     templates = Environment(loader=FileSystemLoader(WEB / "templates"), autoescape=True)
     app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
@@ -155,6 +155,7 @@ def add_dashboard(
         budget = scope.budget_points if scope is not None and scope.budget_points is not None else snapshot.budget_points
         html = templates.get_template("workspace.jinja").render(
             snapshot=snapshot, issues=issues, names=names, can_save=can_save, plan=plan, review=review, revision=revision,
+            approvals_enabled=approvals_enabled, fixture_apply_enabled=fixture_apply_enabled,
             leave=scope.unavailable[0] if scope is not None and len(scope.unavailable) == 1 else None,
             unavailable=scope.unavailable if scope is not None else (), active_budget=budget,
             review_request=view.request.model_dump_json(exclude_none=True),

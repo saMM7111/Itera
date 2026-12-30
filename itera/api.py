@@ -26,6 +26,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from .analysis import sprint_readiness
+from .approvals import ApplyRequest, ApprovalAuthority, AuthorizationRejected, FixtureOutOfDate
 from .config import AppConfig, ConfigError
 from .dashboard import add_dashboard
 from .fixtures import demo_snapshot
@@ -74,6 +75,7 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     state = ReviewState()
     metrics = Metrics(config)
     store = ReviewStore(config.database, metrics) if config.database is not None else None
+    authority = ApprovalAuthority(config.approval_secret) if config.approval_secret is not None else None
     provider = tracer_provider or TracerProvider(
         sampler=ALWAYS_ON, resource=Resource({"service.name": config.service, "service.version": config.build_version}),
     )
@@ -85,6 +87,8 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
         try:
             if store is not None:
                 await asyncio.to_thread(store.check_schema)
+                if authority is not None:
+                    await asyncio.to_thread(store.check_approval_schema)
             state.snapshot = demo_snapshot()
             LOGGER.info("Fixture available for review", extra={"event": "startup_completed"})
             yield
@@ -129,10 +133,23 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     async def review_conflict(request: Request, error: ReviewConflict) -> JSONResponse:
         return JSONResponse({"detail": str(error)}, status_code=409)
 
+    @app.exception_handler(AuthorizationRejected)
+    async def approval_rejected(request: Request, error: AuthorizationRejected) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=403)
+
+    @app.exception_handler(FixtureOutOfDate)
+    async def stale_fixture(request: Request, error: FixtureOutOfDate) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=409)
+
     def require_store() -> ReviewStore:
         if store is None:
             raise HTTPException(503, "Review database is not configured")
         return store
+
+    def require_authority() -> ApprovalAuthority:
+        if authority is None:
+            raise HTTPException(503, "Review approvals are not configured")
+        return authority
 
     @app.get("/health/startup")
     def startup() -> JSONResponse:
@@ -229,14 +246,52 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
             current = find_review(review_id)
             if current.version != request.version:
                 raise ReviewConflict("Review version changed. Open the latest version.")
-            if current.status != "pending":
-                raise ReviewConflict("Rejected reviews are closed")
+            if current.status not in {"pending", "approved"}:
+                raise ReviewConflict("This review is closed")
             try:
                 record = _compute_review(current.snapshot, request.request, review_id=review_id, version=current.version + 1)
             except ValueError:
                 raise HTTPException(422, "Invalid review scope") from None
             require_store().revise(record)
         return JSONResponse(record.model_dump(mode="json"), status_code=201)
+
+    @router.post("/reviews/{review_id}/approve", dependencies=[Depends(require_reviewer)])
+    def approve_review(review_id: UUID, request: ReviewDecision) -> JSONResponse:
+        with metrics.operation("approve_review"):
+            signer = require_authority()
+            grant = require_store().approve(review_id, request.version)
+            authorization = signer.issue(grant)
+        payload = {"review_id": review_id, "version": request.version, "authorization": authorization,
+                   "expires_at": grant.expires_at}
+        return JSONResponse(jsonable_encoder(payload), headers={"Cache-Control": "no-store"})
+
+    @router.post("/reviews/{review_id}/apply")
+    def apply_review(
+        review_id: UUID, request: ApplyRequest, snapshot: Annotated[Snapshot, Depends(require_reviewer)],
+    ) -> JSONResponse:
+        grant = require_authority().read(request.authorization)
+        if (grant.review_id, grant.version) != (review_id, request.version):
+            raise AuthorizationRejected("Approval does not match this review version")
+        database = require_store()
+        if request.dry_run:
+            record = database.authorized_preview(grant, snapshot)
+            return _json_result({"review_id": review_id, "version": request.version, "dry_run": True, "diff": record.diff})
+        with metrics.operation("fixture_apply"):
+            if not config.fixture_apply_enabled:
+                raise AuthorizationRejected("Fixture execution is disabled")
+            result = database.execute_fixture(grant, snapshot)
+        return _json_result({"review_id": review_id, "version": request.version, "status": "simulated",
+                             "source": "fixture", "snapshot": result})
+
+    @router.get("/reviews/{review_id}/execution", dependencies=[Depends(require_reviewer)])
+    def stored_execution(review_id: UUID, version: SavedVersion = None) -> JSONResponse:
+        run = find_review(review_id, version)
+        execution = require_store().fixture_execution(run) if run.status == "simulated" else None
+        if execution is None:
+            raise HTTPException(404, "No fixture execution recorded for this review version")
+        completed_at, snapshot = execution
+        return _json_result({"review_id": review_id, "version": run.version, "status": "simulated",
+                             "source": "fixture", "completed_at": completed_at, "snapshot": snapshot})
 
     @router.get("/reviews/{review_id}/audit", dependencies=[Depends(require_reviewer)])
     def stored_audit(review_id: UUID) -> JSONResponse:
@@ -246,7 +301,10 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
         return _json_result({"review_id": review_id, "events": events})
 
     app.include_router(router)
-    add_dashboard(app, require_reviewer, find_review, metrics, can_save=store is not None)
+    add_dashboard(
+        app, require_reviewer, find_review, metrics, can_save=store is not None,
+        approvals_enabled=authority is not None, fixture_apply_enabled=config.fixture_apply_enabled,
+    )
     return app
 
 

@@ -134,24 +134,36 @@ workspace.addEventListener("click", (event) => {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(exportUrl), 1000);
   });
-  if (action === "save" || action === "revise" || action === "reject") run(async () => {
+  if (["save", "revise", "reject", "approve", "simulate"].includes(action)) run(async () => {
     let path = "/api/reviews";
     let payload;
+    const headers = { "Content-Type": "application/json" };
     if (action === "save") {
       payload = JSON.parse(button.dataset.request);
     } else {
-      path += `/${encodeURIComponent(reviewId)}/${action}`;
+      path += `/${encodeURIComponent(reviewId)}`;
       payload = { version: Number(version) };
       if (action === "revise") payload.request = JSON.parse(button.dataset.request);
+      if (action === "simulate") {
+        const approved = await request(`${path}/approve`, { method: "POST", headers, body: JSON.stringify(payload) });
+        const { authorization } = await approved.json();
+        payload = { ...payload, authorization, dry_run: false };
+      }
+      path += `/${action === "simulate" ? "apply" : action}`;
     }
     const response = await request(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(payload),
     });
     const review = await response.json();
     await showWorkspace({ reviewId: review.review_id }, "#review-status");
-    announce(action === "reject" ? `Rejected review version ${review.version}.` : `Saved review version ${review.version}.`);
+    const messages = {
+      reject: `Rejected review version ${review.version}.`,
+      approve: `Approved review version ${review.version}.`,
+      simulate: `Fixture execution recorded for version ${review.version}.`,
+    };
+    announce(messages[action] || `Saved review version ${review.version}.`);
   });
 });
 
