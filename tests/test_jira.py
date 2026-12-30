@@ -45,7 +45,8 @@ def sprint_details(project="ITER"):
     }
 
 
-def test_capture_reads_mcp_pages_and_maps_jira_data(monkeypatch):
+@pytest.mark.parametrize("estimate", [1.25, {"id": "customfield_10020", "value": 1.25}])
+def test_capture_reads_mcp_pages_and_maps_jira_data(monkeypatch, estimate):
     real_client = httpx.AsyncClient
     calls = []
 
@@ -79,7 +80,7 @@ def test_capture_reads_mcp_pages_and_maps_jira_data(monkeypatch):
                 assert "customfield_10020" in args["fields"]
                 assert "components" in args["fields"]
                 if "sprint = 2" in args["jql"] and "nextPageToken" not in args:
-                    page = search_page(jira_issue("ITER-1", customFields={"Story points": 1.25},
+                    page = search_page(jira_issue("ITER-1", customFields={"Story points": estimate},
                                                   components=[{"name": "API"}]), cursor="next")
                 elif args.get("nextPageToken") == "next":
                     page = search_page(jira_issue("ITER-2", components=[{"name": "API"}, {"name": "Web"}]))
@@ -107,6 +108,18 @@ def test_capture_reads_mcp_pages_and_maps_jira_data(monkeypatch):
     assert second.component is None
     assert backlog.state == "backlog"
     assert backlog.blockers == ("OTHER-4",)
+
+
+def test_snapshot_rejects_an_estimate_from_a_different_field():
+    async def call(name, args):
+        if name == "getJiraBoardSprintData":
+            return sprint_details()
+        return search_page(jira_issue("ITER-1", customFields={
+            "Story points": {"id": "customfield_10021", "value": 5},
+        }))
+
+    with pytest.raises(JiraReadError, match="estimate that does not match the configured field"):
+        asyncio.run(read_snapshot(jira_scope(), call))
 
 
 @pytest.mark.parametrize(("records", "error"), [

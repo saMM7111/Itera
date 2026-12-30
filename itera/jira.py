@@ -126,6 +126,10 @@ def _normalize_issue(record: JiraIssueRecord, scope: JiraScope, in_sprint: bool)
     if not in_sprint and state != "done":
         state = "backlog"
     estimate = fields.custom_fields.get(scope.estimate_field_name) if scope.estimate_field_name else None
+    if isinstance(estimate, dict):
+        if estimate.get("id") != scope.estimate_field_id or "value" not in estimate:
+            raise JiraReadError("Jira returned an estimate that does not match the configured field.")
+        estimate = estimate["value"]
     priority = {"highest": "urgent", "high": "high", "low": "low", "lowest": "low"}
     return Issue(
         key=record.key,
