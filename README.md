@@ -84,6 +84,14 @@ uv run --locked python -m itera dependencies --snapshot .tooling/jira-snapshot.j
 
 `JIRA_EMAIL` and `JIRA_API_TOKEN` are required for each live capture and have no defaults. Keep credentials in your local secret store and inject them into the capture process. Keep exported Jira snapshots out of Git.
 
+Run a read-only freshness check on a ticket before reviewing its assignment. Use the same scope and a saved capture.
+
+```sh
+uv run --locked python -m itera jira-check --jira-scope .tooling/jira-scope.json --snapshot .tooling/jira-snapshot.json --issue ITER-1
+```
+
+The check reads the exact issue directly and confirms its project, current assignee, update timestamp, and open status. A changed or incomplete response exits with an error. A successful check describes the state at the time of the read. An edit by another Jira user can still occur afterward.
+
 ## Local review API
 
 From the repository root in PowerShell, launch Itera and copy the generated local review token to your clipboard.

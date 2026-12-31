@@ -1,12 +1,22 @@
 import asyncio
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
 import pytest
 from mcp.types import CallToolResult, TextContent
 
-from itera.jira import JiraReadError, JiraScope, _response_data, capture_jira, read_snapshot
+from itera.jira import (
+    JiraIssueChanged,
+    JiraReadError,
+    JiraScope,
+    _response_data,
+    capture_jira,
+    read_snapshot,
+    verify_issue_freshness,
+)
+from itera.snapshot import Issue, Snapshot
 
 
 def jira_scope():
@@ -155,6 +165,70 @@ def test_board_project_mismatch_stops_before_search():
 
     with pytest.raises(JiraReadError, match="board does not belong"):
         asyncio.run(read_snapshot(jira_scope(), call))
+
+
+def captured_jira_issue():
+    return Snapshot(
+        source="jira", project_key="ITER", sprint_name="Test sprint", captured_at=datetime.now(UTC),
+        budget_points=20, members=(), issues=(Issue(
+            key="ITER-1", summary="Synthetic work item", updated_at="2026-12-22T21:49:56.028+05:30",
+            points=3, state="todo",
+        ),),
+    )
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_issue_freshness_checks_the_exact_ticket_with_a_direct_read(structured):
+    captured = captured_jira_issue()
+
+    async def call(name, args):
+        assert name == "getJiraIssue"
+        assert args == {
+            "cloudId": "example.atlassian.net", "issueIdOrKey": "ITER-1", "view": "full",
+            "fields": ["project", "assignee", "updated", "status"],
+        }
+        issue = jira_issue("ITER-1", project={"key": "ITER"}, assignee=None)
+        return {"issues": {"nodes": [issue]}} if structured else issue
+
+    assert asyncio.run(verify_issue_freshness(jira_scope(), captured, "ITER-1", call)) == captured.issues[0]
+
+
+@pytest.mark.parametrize("changes", [
+    {"updated": "2026-12-22T21:49:56.029+0530"},
+    {"assignee": {"accountId": "someone-else"}},
+    {"status": {"statusCategory": {"key": "done"}}},
+])
+def test_issue_freshness_refuses_changed_state(changes):
+    async def call(name, args):
+        fields = {"project": {"key": "ITER"}, "assignee": None, **changes}
+        return jira_issue("ITER-1", **fields)
+
+    with pytest.raises(JiraIssueChanged, match="changed after capture"):
+        asyncio.run(verify_issue_freshness(jira_scope(), captured_jira_issue(), "ITER-1", call))
+
+
+@pytest.mark.parametrize(("key", "fields", "message"), [
+    ("OTHER-1", {"project": {"key": "OTHER"}, "assignee": None}, "outside the requested project"),
+    ("ITER-1", {"project": {"key": "ITER"}}, "incomplete issue state"),
+    ("ITER-1", {"project": {"key": "ITER"}, "assignee": None, "updated": "2026-12-22T21:49+0530"}, "rounded"),
+])
+def test_issue_freshness_refuses_mismatched_or_incomplete_responses(key, fields, message):
+    async def call(name, args):
+        return jira_issue(key, **fields)
+
+    with pytest.raises(JiraReadError, match=message):
+        asyncio.run(verify_issue_freshness(jira_scope(), captured_jira_issue(), "ITER-1", call))
+
+
+def test_issue_freshness_refuses_other_sources_and_unknown_issues_before_reading():
+    async def call(name, args):
+        pytest.fail("Unknown or out-of-scope issues must not reach Jira")
+
+    captured = captured_jira_issue()
+    with pytest.raises(JiraReadError, match="must match the configured project"):
+        asyncio.run(verify_issue_freshness(jira_scope(), captured.model_copy(update={"source": "fixture"}), "ITER-1", call))
+    with pytest.raises(JiraReadError, match="Select an issue"):
+        asyncio.run(verify_issue_freshness(jira_scope(), captured, "ITER-2", call))
 
 
 def test_credential_errors_hide_jira_response_content():

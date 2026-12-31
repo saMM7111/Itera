@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from .analysis import analyze, sprint_readiness
 from .dependencies import order_dependencies
 from .fixtures import demo_snapshot
-from .jira import JiraReadError, JiraScope, capture_jira
+from .jira import JiraReadError, JiraScope, capture_jira, check_jira_issue
 from .ollama import annotate
 from .planner import plan_greedy, plan_weighted, rank_assignees
 from .rebalance import plan_rebalanced
@@ -24,7 +24,7 @@ ANALYSIS_MODES = ("triage", "risk", "standup")
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Inspect a sprint snapshot.")
-    parser.add_argument("command", choices=("snapshot", "dependencies", "plan", "jira", "what-if", "assignees",
+    parser.add_argument("command", choices=("snapshot", "dependencies", "plan", "jira", "jira-check", "what-if", "assignees",
                                             "readiness", *ANALYSIS_MODES),
                         nargs="?", default="snapshot")
     parser.add_argument("--snapshot", type=Path, help="Use a saved sprint snapshot JSON file.")
@@ -36,7 +36,7 @@ def main() -> None:
     parser.add_argument("--urgent", action="append", default=[], metavar="ISSUE", help="Make backlog work urgent in what-if.")
     parser.add_argument("--cut", action="append", default=[], metavar="ISSUE", help="Exclude unfinished work in what-if.")
     parser.add_argument("--budget", metavar="POINTS", help="Set the sprint budget in what-if.")
-    parser.add_argument("--issue", metavar="ISSUE", help="Select the ticket for the assignees report.")
+    parser.add_argument("--issue", metavar="ISSUE", help="Select the ticket for assignees or jira-check.")
     args = parser.parse_args()
     if args.strategy is not None and args.command != "plan":
         parser.error("--strategy requires the plan command")
@@ -46,24 +46,39 @@ def main() -> None:
         parser.error("--ollama requires triage, risk, or standup")
     if args.command != "what-if" and (args.leave or args.urgent or args.cut or args.budget is not None):
         parser.error("--leave, --urgent, --cut and --budget require the what-if command")
-    if (args.command == "assignees") != (args.issue is not None):
-        parser.error("--issue is required for the assignees command only")
-    if args.command == "jira":
-        if args.jira_scope is None or args.snapshot is not None:
-            parser.error("jira requires --jira-scope and reads directly from Jira")
+    if (args.command in {"assignees", "jira-check"}) != (args.issue is not None):
+        parser.error("--issue is required for assignees and jira-check only")
+    if args.command in {"jira", "jira-check"}:
+        if args.jira_scope is None:
+            parser.error("jira and jira-check require --jira-scope")
+        if args.command == "jira" and args.snapshot is not None:
+            parser.error("jira reads directly from Jira")
+        if args.command == "jira-check" and args.snapshot is None:
+            parser.error("jira-check requires a previously captured --snapshot")
         try:
             scope = JiraScope.model_validate_json(args.jira_scope.read_bytes())
-            snapshot = asyncio.run(capture_jira(scope, os.getenv("JIRA_EMAIL", ""), os.getenv("JIRA_API_TOKEN", "")))
         except OSError:
             parser.error("could not read the Jira scope file")
         except ValidationError:
             parser.error("Jira scope file does not match the Itera Jira scope schema")
+        email, token = os.getenv("JIRA_EMAIL", ""), os.getenv("JIRA_API_TOKEN", "")
+        try:
+            if args.command == "jira":
+                snapshot = asyncio.run(capture_jira(scope, email, token))
+                print(snapshot.model_dump_json(indent=2))
+            else:
+                captured = Snapshot.model_validate_json(args.snapshot.read_bytes())
+                issue = asyncio.run(check_jira_issue(scope, captured, args.issue, email, token))
+                print(json.dumps({"dry_run": True, "status": "current", "issue_key": issue.key}, indent=2))
+        except OSError:
+            parser.error("could not read the snapshot file")
+        except ValidationError:
+            parser.error("snapshot file does not match the Itera snapshot schema")
         except JiraReadError as error:
             parser.error(str(error))
-        print(snapshot.model_dump_json(indent=2))
         return
     if args.jira_scope is not None:
-        parser.error("--jira-scope requires the jira command")
+        parser.error("--jira-scope requires jira or jira-check")
     try:
         snapshot = (
             Snapshot.model_validate_json(args.snapshot.read_bytes()) if args.snapshot else demo_snapshot()

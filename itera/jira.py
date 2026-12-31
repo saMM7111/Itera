@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
@@ -22,6 +23,10 @@ JiraReader = Callable[[str, dict[str, object]], Awaitable[dict]]
 
 class JiraReadError(Exception):
     """A Jira read failed or returned data that Itera cannot safely interpret."""
+
+
+class JiraIssueChanged(JiraReadError):
+    """A Jira issue no longer matches the captured state."""
 
 
 class JiraScope(SnapshotRecord):
@@ -66,6 +71,34 @@ class JiraIssueFields(BaseModel):
 class JiraIssueRecord(BaseModel):
     key: IssueKey
     fields: JiraIssueFields
+
+
+class JiraAccount(BaseModel):
+    account_id: Label = Field(alias="accountId")
+
+
+class JiraAssignmentState(BaseModel):
+    key: IssueKey
+    project: Label = Field(validation_alias=AliasPath("fields", "project", "key"))
+    assignee: JiraAccount | None = Field(validation_alias=AliasPath("fields", "assignee"))
+    updated: AwareDatetime = Field(validation_alias=AliasPath("fields", "updated"))
+    status: Literal["new", "indeterminate", "done"] = Field(
+        validation_alias=AliasPath("fields", "status", "statusCategory", "key")
+    )
+
+    @classmethod
+    def read(cls, response: dict) -> "JiraAssignmentState":
+        if "issues" in response:
+            issues = response["issues"]
+            nodes = issues.get("nodes") if isinstance(issues, dict) else None
+            if not isinstance(nodes, list) or len(nodes) != 1:
+                raise JiraReadError("Jira did not return exactly one issue for the freshness check.")
+            response = nodes[0]
+        state = cls.model_validate(response)
+        timestamp = response["fields"]["updated"]
+        if not isinstance(timestamp, str) or re.search(r"T\d{2}:\d{2}:\d{2}", timestamp) is None:
+            raise JiraReadError("Jira returned an update time rounded to the minute. Capture the issue again.")
+        return state
 
 
 class JiraPageInfo(BaseModel):
@@ -182,7 +215,36 @@ async def read_snapshot(scope: JiraScope, call: JiraReader) -> Snapshot:
         raise JiraReadError("Jira returned missing, invalid, or conflicting sprint fields.") from None
 
 
-async def capture_jira(scope: JiraScope, email: str, api_token: str) -> Snapshot:
+async def verify_issue_freshness(scope: JiraScope, snapshot: Snapshot, issue_key: str, call: JiraReader) -> Issue:
+    if snapshot.source != "jira" or snapshot.project_key != scope.project_key:
+        raise JiraReadError("The captured Jira snapshot must match the configured project.")
+    captured = next((issue for issue in snapshot.issues if issue.key == issue_key), None)
+    if captured is None or not issue_key.startswith(f"{scope.project_key}-"):
+        raise JiraReadError("Select an issue from the captured Jira project.")
+    if captured.state == "done":
+        raise JiraIssueChanged("The captured issue was already complete.")
+
+    response = await call("getJiraIssue", {
+        "cloudId": scope.site,
+        "issueIdOrKey": captured.key,
+        "view": "full",
+        "fields": ["project", "assignee", "updated", "status"],
+    })
+    try:
+        current = JiraAssignmentState.read(response)
+    except ValidationError:
+        raise JiraReadError("Jira returned incomplete issue state for the freshness check.") from None
+    if current.key != captured.key or current.project != scope.project_key:
+        raise JiraReadError("Jira returned an issue outside the requested project or scope.")
+    owner = current.assignee.account_id if current.assignee is not None else None
+    expected_status = {"todo": "new", "in_progress": "indeterminate"}.get(captured.state)
+    if (current.status == "done" or owner != captured.assignee_id or current.updated != captured.updated_at
+            or (expected_status is not None and current.status != expected_status)):
+        raise JiraIssueChanged("The issue changed after capture. Capture the sprint again before review.")
+    return captured
+
+
+async def _read_jira[T](email: str, api_token: str, read_jira: Callable[[JiraReader], Awaitable[T]]) -> T:
     if not email or not api_token:
         raise JiraReadError("Set JIRA_EMAIL and JIRA_API_TOKEN before connecting to Jira.")
     try:
@@ -196,11 +258,21 @@ async def capture_jira(scope: JiraScope, email: str, api_token: str) -> Snapshot
                             return _response_data(await session.call_tool(name, args))
 
                         try:
-                            snapshot = await read_snapshot(scope, call)
+                            data = await read_jira(call)
                         except JiraReadError as error:
                             failure = error
                         else:
-                            return snapshot
+                            return data
     except (TimeoutError, httpx.HTTPError, McpError, ExceptionGroup):
         raise JiraReadError("Could not complete the Atlassian MCP read. Check connectivity and Jira access.") from None
     raise failure
+
+
+async def capture_jira(scope: JiraScope, email: str, api_token: str) -> Snapshot:
+    return await _read_jira(email, api_token, lambda call: read_snapshot(scope, call))
+
+
+async def check_jira_issue(
+    scope: JiraScope, snapshot: Snapshot, issue_key: str, email: str, api_token: str,
+) -> Issue:
+    return await _read_jira(email, api_token, lambda call: verify_issue_freshness(scope, snapshot, issue_key, call))
