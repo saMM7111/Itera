@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
@@ -14,6 +14,7 @@ from .approvals import (
     ApprovalGrant, AuthorizationRejected, check_binding, create_grant, simulate_fixture, verify_fixture,
 )
 from .config import DatabaseConfig
+from .jira import JIRA_REQUEST_TIMEOUT_SECONDS
 from .reviews import ReviewEvent, ReviewRun
 from .snapshot import Snapshot
 from .telemetry import DatabaseOperation, Metrics
@@ -166,7 +167,7 @@ class ReviewStore:
                 "SELECT 1 FROM public.itera_jira_dispatch AS dispatch WHERE site = %s AND issue_key = %s "
                 "AND NOT EXISTS (SELECT 1 FROM public.itera_review_event AS event "
                 "WHERE event.review_id = dispatch.review_id AND event.version = dispatch.version "
-                "AND event.action IN ('jira_applied', 'jira_apply_refused')) LIMIT 1",
+                "AND event.action IN ('jira_applied', 'jira_apply_refused', 'jira_apply_reconciled')) LIMIT 1",
                 (site, issue_key),
             ).fetchone()
             if blocking is not None:
@@ -183,6 +184,31 @@ class ReviewStore:
             if current.status != "applying":
                 raise ReviewConflict("Jira execution is no longer in progress")
             self._append_event(connection, current, outcome, datetime.now(UTC))
+
+    def jira_reconciliation_review(self, review_id: UUID, version: int) -> ReviewRun:
+        with self._connection("read_jira_reconciliation") as connection:
+            current = self._lock_version(connection, review_id, version)
+            if current.status == "applying":
+                grant = self._authorization(connection, current)
+                if grant is None or datetime.now(UTC) < grant.expires_at + timedelta(seconds=JIRA_REQUEST_TIMEOUT_SECONDS):
+                    raise ReviewConflict("Jira execution may still be in progress. Check the outcome again later.")
+            elif current.status not in {"uncertain", "applied"}:
+                raise ReviewConflict("This review has no Jira assignment outcome to verify")
+            return current
+
+    def record_jira_observation(self, review_id: UUID, version: int, verified: bool) -> ReviewRun:
+        with self._connection("record_jira_reconciliation") as connection:
+            current = self._lock_version(connection, review_id, version)
+            if current.status == "applied":
+                return current
+            if current.status not in {"applying", "uncertain"}:
+                raise ReviewConflict("This review has no Jira assignment outcome to verify")
+            if verified:
+                self._append_event(connection, current, "jira_apply_reconciled", datetime.now(UTC))
+                return current.model_copy(update={"status": "applied"})
+            if current.status == "applying":
+                self._append_event(connection, current, "jira_apply_uncertain", datetime.now(UTC))
+            return current.model_copy(update={"status": "uncertain"})
 
     def execute_fixture(self, grant: ApprovalGrant, snapshot: Snapshot) -> Snapshot:
         with self._connection("fixture_apply") as connection:
@@ -249,7 +275,7 @@ class ReviewStore:
         statuses = {
             "review_rejected": "rejected", "review_approved": "approved", "fixture_applied": "simulated",
             "jira_apply_started": "applying", "jira_applied": "applied", "jira_apply_uncertain": "uncertain",
-            "jira_apply_refused": "refused",
+            "jira_apply_refused": "refused", "jira_apply_reconciled": "applied",
         }
         return ReviewRun.model_validate({**row[0], "status": statuses.get(row[1], "pending")})
 
@@ -277,5 +303,6 @@ class ReviewStore:
                 (review_id,),
             ).fetchall()
             return tuple(
-                ReviewEvent(version=row[0], sequence=row[1], action=row[2], actor=row[3], created_at=row[4]) for row in rows
+                ReviewEvent(version=row[0], sequence=row[1], action=row[2], actor=row[3], created_at=row[4].astimezone(UTC))
+                for row in rows
             )

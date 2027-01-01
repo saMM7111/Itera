@@ -5,9 +5,10 @@
 
 <section id="overview" class="heading" aria-labelledby="workspace-title">
   <div>
-    <div class="source-row"><span class="badge source"><span class="status-dot"></span>{{ snapshot.source | capitalize }} data</span><span class="badge dry-run">Dry run</span>
+    <div class="source-row"><span class="badge source"><span class="status-dot"></span>{{ snapshot.source | capitalize }} data</span>
+      {% if not review or review.status not in ('applying', 'applied', 'uncertain', 'refused') %}<span class="badge dry-run">Dry run</span>{% endif %}
       {% if review and not revision %}<span class="badge subtle">Saved snapshot</span>{% endif %}
-      {% if review %}<span class="badge {{ 'warning' if review.status == 'rejected' else 'subtle' }}" id="review-status" tabindex="-1">{% if revision %}Revision of version {{ review.version }}{% else %}Version {{ review.version }} · {{ review.status | capitalize }}{% endif %}</span>{% endif %}
+      {% if review %}<span class="badge {{ 'warning' if review.status in ('rejected', 'uncertain', 'refused') else 'subtle' }}" id="review-status" tabindex="-1">{% if revision %}Revision of version {{ review.version }}{% else %}Version {{ review.version }} · {{ review.status | capitalize }}{% endif %}</span>{% endif %}
     </div>
     <h1 id="workspace-title" tabindex="-1">Sprint review</h1>
     <p class="subtitle">{{ snapshot.sprint_name }} <span aria-hidden="true">·</span> {{ snapshot.project_key }} <span aria-hidden="true">·</span> {{ snapshot.captured_at.strftime('%d %b %Y') }}</p>
@@ -19,6 +20,7 @@
     {% if revision %}<button type="button" class="button secondary" data-action="cancel-revision" data-review-id="{{ review.review_id }}">Cancel revision</button>{% endif %}
     {% if review and not revision and review.status == 'pending' and review.diff and approvals_enabled and snapshot.source == 'fixture' %}<button type="button" class="button primary" data-action="approve" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Approve review</button>{% endif %}
     {% if review and not revision and review.status == 'approved' and fixture_apply_enabled and snapshot.source == 'fixture' %}<button type="button" class="button primary" data-action="simulate" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Simulate apply</button>{% endif %}
+    {% if review and not revision and jira_available and review.status in ('applying', 'uncertain') %}<button type="button" class="button secondary" data-action="reconcile" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Check Jira outcome</button>{% endif %}
     {% if review and not revision and review.status in ('pending', 'approved') %}<button type="button" class="button secondary danger" data-action="reject" data-review-id="{{ review.review_id }}" data-version="{{ review.version }}">Reject review</button>{% endif %}
     {% if review and not revision %}<button type="button" class="button secondary" data-action="new">New preview</button>{% endif %}
   </div>
@@ -121,3 +123,24 @@
     </table>
   </div>
 </details>
+
+{% if events %}
+<details class="panel backlog">
+  <summary class="panel-header"><span><strong>Review history</strong><small>{{ events | length }} events</small></span></summary>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">Version</th><th scope="col">Event</th><th scope="col">Actor</th><th scope="col">Time (UTC)</th></tr></thead>
+      <tbody>
+        {% for event in events %}
+          <tr>
+            <th scope="row">{{ event.version }}</th>
+            <td>{{ {'jira_apply_reconciled': 'Jira assignee confirmed by follow-up', 'jira_apply_uncertain': 'Jira outcome unverified'}.get(event.action, event.action | replace('_', ' ') | capitalize) }}</td>
+            <td>{{ event.actor | replace('_', ' ') | capitalize }}</td>
+            <td><time datetime="{{ event.created_at.isoformat() }}">{{ event.created_at.strftime('%d %b %Y %H:%M:%S') }}</time></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}

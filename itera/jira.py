@@ -20,6 +20,7 @@ from .snapshot import Issue, IssueKey, JiraOrigin, JiraSite, Label, Member, Poin
 
 
 MCP_URL = "https://mcp.atlassian.com/v2/mcp?tools=all"
+JIRA_REQUEST_TIMEOUT_SECONDS = 120
 JiraReader = Callable[[str, dict[str, object]], Awaitable[dict]]
 
 
@@ -262,7 +263,7 @@ async def _read_jira[T](email: str, api_token: str, read_jira: Callable[[JiraRea
     if not email or not api_token:
         raise JiraReadError("Set JIRA_EMAIL and JIRA_API_TOKEN before connecting to Jira.")
     try:
-        async with asyncio.timeout(120):
+        async with asyncio.timeout(JIRA_REQUEST_TIMEOUT_SECONDS):
             async with httpx.AsyncClient(auth=httpx.BasicAuth(email, api_token), timeout=15) as http:
                 async with streamable_http_client(MCP_URL, http_client=http) as (read, write, _):
                     async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=20)) as session:
@@ -340,3 +341,17 @@ async def check_jira_assignment(
         if write_started:
             raise JiraWriteUncertain("The Jira assignment outcome is unverified. Check Jira before taking further action.") from None
         raise
+
+
+async def observe_jira_assignment(scope: JiraScope, run: ReviewRun, email: str, api_token: str) -> bool:
+    # This read remains available when the runtime writes flag is unset.
+    target = run.diff[0].issue_key if run.diff else None
+    change = approved_jira_change(scope, target, run)
+    captured = next(issue for issue in run.snapshot.issues if issue.key == change.issue_key)
+
+    async def read_back(call: JiraReader) -> bool:
+        current = await _read_issue_assignment(scope, change.issue_key, call)
+        return (current.assignee is not None and current.assignee.account_id == change.after
+                and current.updated > captured.updated_at)
+
+    return await _read_jira(email, api_token, read_back)

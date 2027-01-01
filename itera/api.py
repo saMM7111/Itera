@@ -32,6 +32,7 @@ from .dashboard import add_dashboard
 from .fixtures import demo_snapshot
 from .jira import (
     JiraIssueChanged, JiraReadError, JiraWriteUncertain, approved_jira_change, capture_jira, check_jira_assignment,
+    observe_jira_assignment,
 )
 from .planner import plan_greedy, plan_weighted, rank_assignees
 from .rebalance import plan_rebalanced
@@ -93,7 +94,7 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
                 await asyncio.to_thread(store.check_schema)
                 if authority is not None:
                     await asyncio.to_thread(store.check_approval_schema)
-                if jira is not None and jira.apply_issue is not None:
+                if jira is not None:
                     await asyncio.to_thread(store.check_jira_schema)
             if jira is None:
                 state.snapshot = demo_snapshot()
@@ -342,6 +343,19 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
         return _json_result({"review_id": review_id, "version": run.version, "status": "simulated",
                              "source": "fixture", "completed_at": completed_at, "snapshot": snapshot})
 
+    @router.post("/reviews/{review_id}/reconcile", dependencies=[Depends(require_reviewer)])
+    async def reconcile_jira(review_id: UUID, request: ReviewDecision) -> JSONResponse:
+        if jira is None:
+            raise AuthorizationRejected("Jira access is not configured")
+        database = require_store()
+        with metrics.operation("jira_reconcile"):
+            run = await asyncio.to_thread(database.jira_reconciliation_review, review_id, request.version)
+            if run.status != "applied":
+                with metrics.jira_operation("observe_assignment"):
+                    verified = await observe_jira_assignment(jira.scope, run, jira.email, jira.token.get_secret_value())
+                run = await asyncio.to_thread(database.record_jira_observation, review_id, run.version, verified)
+        return _json_result({"review_id": review_id, "version": run.version, "status": run.status})
+
     @router.get("/reviews/{review_id}/audit", dependencies=[Depends(require_reviewer)])
     def stored_audit(review_id: UUID) -> JSONResponse:
         events = require_store().audit(review_id)
@@ -353,6 +367,7 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     add_dashboard(
         app, require_reviewer, find_review, metrics, can_save=store is not None,
         approvals_enabled=authority is not None, fixture_apply_enabled=config.fixture_apply_enabled,
+        read_audit=store.audit if store is not None else None, jira_available=jira is not None,
     )
     return app
 

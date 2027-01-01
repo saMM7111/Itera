@@ -134,7 +134,7 @@ workspace.addEventListener("click", (event) => {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(exportUrl), 1000);
   });
-  if (["save", "revise", "reject", "approve", "simulate"].includes(action)) run(async () => {
+  if (["save", "revise", "reject", "approve", "simulate", "reconcile"].includes(action)) run(async () => {
     let path = "/api/reviews";
     let payload;
     const headers = { "Content-Type": "application/json" };
@@ -162,6 +162,7 @@ workspace.addEventListener("click", (event) => {
       reject: `Rejected review version ${review.version}.`,
       approve: `Approved review version ${review.version}.`,
       simulate: `Fixture execution recorded for version ${review.version}.`,
+      reconcile: review.status === "applied" ? "Jira confirms the reviewed assignee." : "The Jira outcome is still unverified.",
     };
     announce(messages[action] || `Saved review version ${review.version}.`);
   });

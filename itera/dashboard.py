@@ -18,7 +18,7 @@ from jinja2 import Environment, FileSystemLoader
 from .analysis import analyze, sprint_readiness
 from .fixtures import demo_previous_snapshot
 from .rebalance import plan_rebalanced
-from .reviews import AssigneeDiff, ReviewRequest, ReviewRun, assignee_diff
+from .reviews import AssigneeDiff, ReviewEvent, ReviewRequest, ReviewRun, assignee_diff
 from .scenarios import Scenario, compare_scenario
 from .snapshot import Snapshot
 from .telemetry import Metrics
@@ -118,6 +118,7 @@ def _workloads(snapshot: Snapshot, assignments: list[dict] | None, scope: Scenar
 def add_dashboard(
     app: FastAPI, require_reviewer: Callable[..., Snapshot], find_review: Callable[[UUID, int | None], ReviewRun],
     metrics: Metrics, *, can_save: bool, approvals_enabled: bool, fixture_apply_enabled: bool,
+    read_audit: Callable[[UUID], tuple[ReviewEvent, ...]] | None, jira_available: bool,
 ) -> None:
     templates = Environment(loader=FileSystemLoader(WEB / "templates"), autoescape=True)
     app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
@@ -148,6 +149,7 @@ def add_dashboard(
             readiness = sprint_readiness(snapshot)
         previous = demo_previous_snapshot() if snapshot.source == "fixture" else None
         standup = await analyze(snapshot, "standup", previous=previous)
+        events = await to_thread(read_audit, review.review_id) if review is not None and read_audit is not None else ()
         issues = {issue.key: issue for issue in snapshot.issues}
         names = {member.account_id: member.name for member in snapshot.members}
         committed_points = sum(issue.points for issue in snapshot.issues
@@ -156,6 +158,7 @@ def add_dashboard(
         html = templates.get_template("workspace.jinja").render(
             snapshot=snapshot, issues=issues, names=names, can_save=can_save, plan=plan, review=review, revision=revision,
             approvals_enabled=approvals_enabled, fixture_apply_enabled=fixture_apply_enabled,
+            events=events, jira_available=jira_available,
             leave=scope.unavailable[0] if scope is not None and len(scope.unavailable) == 1 else None,
             unavailable=scope.unavailable if scope is not None else (), active_budget=budget,
             review_request=view.request.model_dump_json(exclude_none=True),
