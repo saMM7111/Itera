@@ -1,4 +1,4 @@
-"""Local HTTP entry point for reviewing a synthetic sprint."""
+"""Local HTTP entry point for reviewing a sprint."""
 
 import asyncio
 import json
@@ -26,10 +26,13 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from .analysis import sprint_readiness
-from .approvals import ApplyRequest, ApprovalAuthority, AuthorizationRejected, FixtureOutOfDate
+from .approvals import ApplyRequest, ApprovalAuthority, AuthorizationRejected, FixtureOutOfDate, verify_fixture
 from .config import AppConfig, ConfigError
 from .dashboard import add_dashboard
 from .fixtures import demo_snapshot
+from .jira import (
+    JiraIssueChanged, JiraReadError, JiraWriteUncertain, approved_jira_change, capture_jira, check_jira_assignment,
+)
 from .planner import plan_greedy, plan_weighted, rank_assignees
 from .rebalance import plan_rebalanced
 from .review_store import ReviewConflict, ReviewNotFound, ReviewStore, StoreTimeout, StoreUnavailable
@@ -76,6 +79,7 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     metrics = Metrics(config)
     store = ReviewStore(config.database, metrics) if config.database is not None else None
     authority = ApprovalAuthority(config.approval_secret) if config.approval_secret is not None else None
+    jira = config.jira
     provider = tracer_provider or TracerProvider(
         sampler=ALWAYS_ON, resource=Resource({"service.name": config.service, "service.version": config.build_version}),
     )
@@ -89,8 +93,14 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
                 await asyncio.to_thread(store.check_schema)
                 if authority is not None:
                     await asyncio.to_thread(store.check_approval_schema)
-            state.snapshot = demo_snapshot()
-            LOGGER.info("Fixture available for review", extra={"event": "startup_completed"})
+                if jira is not None and jira.apply_issue is not None:
+                    await asyncio.to_thread(store.check_jira_schema)
+            if jira is None:
+                state.snapshot = demo_snapshot()
+            else:
+                with metrics.jira_operation("capture"):
+                    state.snapshot = await capture_jira(jira.scope, jira.email, jira.token.get_secret_value())
+            LOGGER.info("Sprint available for review", extra={"event": "startup_completed"})
             yield
         finally:
             state.draining = True
@@ -140,6 +150,18 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     @app.exception_handler(FixtureOutOfDate)
     async def stale_fixture(request: Request, error: FixtureOutOfDate) -> JSONResponse:
         return JSONResponse({"detail": str(error)}, status_code=409)
+
+    @app.exception_handler(JiraIssueChanged)
+    async def stale_jira(request: Request, error: JiraIssueChanged) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=409)
+
+    @app.exception_handler(JiraWriteUncertain)
+    async def unverified_jira(request: Request, error: JiraWriteUncertain) -> JSONResponse:
+        return JSONResponse({"detail": str(error), "status": "uncertain"}, status_code=502)
+
+    @app.exception_handler(JiraReadError)
+    async def jira_unavailable(request: Request, error: JiraReadError) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=503)
 
     def require_store() -> ReviewStore:
         if store is None:
@@ -259,27 +281,54 @@ def create_app(config: AppConfig | None = None, tracer_provider: TracerProvider 
     def approve_review(review_id: UUID, request: ReviewDecision) -> JSONResponse:
         with metrics.operation("approve_review"):
             signer = require_authority()
-            grant = require_store().approve(review_id, request.version)
+            verifier = (lambda run: approved_jira_change(jira.scope, jira.apply_issue, run)) if jira is not None else None
+            grant = require_store().approve(review_id, request.version, verifier)
             authorization = signer.issue(grant)
         payload = {"review_id": review_id, "version": request.version, "authorization": authorization,
                    "expires_at": grant.expires_at}
         return JSONResponse(jsonable_encoder(payload), headers={"Cache-Control": "no-store"})
 
     @router.post("/reviews/{review_id}/apply")
-    def apply_review(
+    async def apply_review(
         review_id: UUID, request: ApplyRequest, snapshot: Annotated[Snapshot, Depends(require_reviewer)],
     ) -> JSONResponse:
         grant = require_authority().read(request.authorization)
         if (grant.review_id, grant.version) != (review_id, request.version):
             raise AuthorizationRejected("Approval does not match this review version")
         database = require_store()
+        record = await asyncio.to_thread(database.authorized_review, grant)
+        if record.snapshot.source == "jira":
+            if jira is None:
+                raise AuthorizationRejected("Jira execution is disabled")
+            change = approved_jira_change(jira.scope, jira.apply_issue, record)
+            with metrics.operation("jira_check" if request.dry_run else "jira_apply"):
+                if not request.dry_run:
+                    await asyncio.to_thread(database.claim_jira, grant, jira.scope.site, change.issue_key)
+                try:
+                    with metrics.jira_operation("check_assignment" if request.dry_run else "apply_assignment"):
+                        await check_jira_assignment(
+                            jira.scope, record, change, grant, jira.email, jira.token.get_secret_value(),
+                            dry_run=request.dry_run,
+                        )
+                except JiraWriteUncertain:
+                    await asyncio.to_thread(database.finish_jira, grant, "jira_apply_uncertain")
+                    raise
+                except (JiraReadError, AuthorizationRejected):
+                    if not request.dry_run:
+                        await asyncio.to_thread(database.finish_jira, grant, "jira_apply_refused")
+                    raise
+                if not request.dry_run:
+                    await asyncio.to_thread(database.finish_jira, grant, "jira_applied")
+                    return _json_result({"review_id": review_id, "version": request.version, "status": "applied",
+                                         "source": "jira", "issue_key": change.issue_key})
         if request.dry_run:
-            record = database.authorized_preview(grant, snapshot)
+            if record.snapshot.source == "fixture":
+                verify_fixture(record, snapshot)
             return _json_result({"review_id": review_id, "version": request.version, "dry_run": True, "diff": record.diff})
         with metrics.operation("fixture_apply"):
             if not config.fixture_apply_enabled:
                 raise AuthorizationRejected("Fixture execution is disabled")
-            result = database.execute_fixture(grant, snapshot)
+            result = await asyncio.to_thread(database.execute_fixture, grant, snapshot)
         return _json_result({"review_id": review_id, "version": request.version, "status": "simulated",
                              "source": "fixture", "snapshot": result})
 

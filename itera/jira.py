@@ -14,7 +14,9 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, TextContent
 from pydantic import AliasPath, AwareDatetime, BaseModel, Field, ValidationError
 
-from .snapshot import Issue, IssueKey, Label, Member, Points, Snapshot, SnapshotRecord
+from .approvals import ApprovalGrant, AuthorizationRejected, check_expiry
+from .reviews import AssigneeDiff, ReviewRun
+from .snapshot import Issue, IssueKey, JiraOrigin, JiraSite, Label, Member, Points, ProjectKey, Snapshot, SnapshotRecord
 
 
 MCP_URL = "https://mcp.atlassian.com/v2/mcp?tools=all"
@@ -29,9 +31,13 @@ class JiraIssueChanged(JiraReadError):
     """A Jira issue no longer matches the captured state."""
 
 
+class JiraWriteUncertain(JiraReadError):
+    """Jira may have received an assignment whose outcome is unverified."""
+
+
 class JiraScope(SnapshotRecord):
-    site: Annotated[str, Field(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net$")]
-    project_key: Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]*$")]
+    site: JiraSite
+    project_key: ProjectKey
     board_id: Annotated[int, Field(gt=0, strict=True)]
     budget_points: Points
     members: tuple[Member, ...]
@@ -184,14 +190,7 @@ async def read_snapshot(scope: JiraScope, call: JiraReader) -> Snapshot:
     if (scope.estimate_field_id is None) != (scope.estimate_field_name is None):
         raise JiraReadError("Set both the Jira estimate field ID and its display name.")
     try:
-        sprint = SprintDetails.model_validate(await call("getJiraBoardSprintData", {
-            "cloudId": scope.site,
-            "boardId": scope.board_id,
-            "projectKeyOrId": scope.project_key,
-            "includeIssues": False,
-        }))
-        if sprint.board_project != scope.project_key:
-            raise JiraReadError("The Jira board does not belong to the configured project.")
+        sprint = await _active_sprint(scope, call)
 
         project = f"project = {scope.project_key}"
         active = await _search_issues(scope, call, f"{project} AND sprint = {sprint.sprint_id} ORDER BY key ASC")
@@ -204,6 +203,7 @@ async def read_snapshot(scope: JiraScope, call: JiraReader) -> Snapshot:
         return Snapshot(
             source="jira",
             project_key=scope.project_key,
+            jira_origin=JiraOrigin(site=scope.site, board_id=scope.board_id, sprint_id=sprint.sprint_id),
             sprint_name=sprint.name,
             captured_at=datetime.now(UTC),
             budget_points=scope.budget_points,
@@ -215,6 +215,15 @@ async def read_snapshot(scope: JiraScope, call: JiraReader) -> Snapshot:
         raise JiraReadError("Jira returned missing, invalid, or conflicting sprint fields.") from None
 
 
+async def _active_sprint(scope: JiraScope, call: JiraReader) -> SprintDetails:
+    sprint = SprintDetails.model_validate(await call("getJiraBoardSprintData", {
+        "cloudId": scope.site, "boardId": scope.board_id, "projectKeyOrId": scope.project_key, "includeIssues": False,
+    }))
+    if sprint.board_project != scope.project_key:
+        raise JiraReadError("The Jira board does not belong to the configured project.")
+    return sprint
+
+
 async def verify_issue_freshness(scope: JiraScope, snapshot: Snapshot, issue_key: str, call: JiraReader) -> Issue:
     if snapshot.source != "jira" or snapshot.project_key != scope.project_key:
         raise JiraReadError("The captured Jira snapshot must match the configured project.")
@@ -224,9 +233,19 @@ async def verify_issue_freshness(scope: JiraScope, snapshot: Snapshot, issue_key
     if captured.state == "done":
         raise JiraIssueChanged("The captured issue was already complete.")
 
+    current = await _read_issue_assignment(scope, captured.key, call)
+    owner = current.assignee.account_id if current.assignee is not None else None
+    expected_status = {"todo": "new", "in_progress": "indeterminate"}.get(captured.state)
+    if (current.status == "done" or owner != captured.assignee_id or current.updated != captured.updated_at
+            or (expected_status is not None and current.status != expected_status)):
+        raise JiraIssueChanged("The issue changed after capture. Capture the sprint again before review.")
+    return captured
+
+
+async def _read_issue_assignment(scope: JiraScope, issue_key: str, call: JiraReader) -> JiraAssignmentState:
     response = await call("getJiraIssue", {
         "cloudId": scope.site,
-        "issueIdOrKey": captured.key,
+        "issueIdOrKey": issue_key,
         "view": "full",
         "fields": ["project", "assignee", "updated", "status"],
     })
@@ -234,14 +253,9 @@ async def verify_issue_freshness(scope: JiraScope, snapshot: Snapshot, issue_key
         current = JiraAssignmentState.read(response)
     except ValidationError:
         raise JiraReadError("Jira returned incomplete issue state for the freshness check.") from None
-    if current.key != captured.key or current.project != scope.project_key:
+    if current.key != issue_key or current.project != scope.project_key:
         raise JiraReadError("Jira returned an issue outside the requested project or scope.")
-    owner = current.assignee.account_id if current.assignee is not None else None
-    expected_status = {"todo": "new", "in_progress": "indeterminate"}.get(captured.state)
-    if (current.status == "done" or owner != captured.assignee_id or current.updated != captured.updated_at
-            or (expected_status is not None and current.status != expected_status)):
-        raise JiraIssueChanged("The issue changed after capture. Capture the sprint again before review.")
-    return captured
+    return current
 
 
 async def _read_jira[T](email: str, api_token: str, read_jira: Callable[[JiraReader], Awaitable[T]]) -> T:
@@ -259,7 +273,7 @@ async def _read_jira[T](email: str, api_token: str, read_jira: Callable[[JiraRea
 
                         try:
                             data = await read_jira(call)
-                        except JiraReadError as error:
+                        except (JiraReadError, AuthorizationRejected) as error:
                             failure = error
                         else:
                             return data
@@ -276,3 +290,53 @@ async def check_jira_issue(
     scope: JiraScope, snapshot: Snapshot, issue_key: str, email: str, api_token: str,
 ) -> Issue:
     return await _read_jira(email, api_token, lambda call: verify_issue_freshness(scope, snapshot, issue_key, call))
+
+
+def approved_jira_change(scope: JiraScope, allowed_issue: str | None, run: ReviewRun) -> AssigneeDiff:
+    origin = run.snapshot.jira_origin
+    if (allowed_issue is None or run.snapshot.source != "jira" or origin is None
+            or (origin.site, origin.board_id, run.snapshot.project_key) != (scope.site, scope.board_id, scope.project_key)
+            or not run.diff or len(run.diff) != 1 or run.diff[0].issue_key != allowed_issue):
+        raise AuthorizationRejected("Jira approval requires one assignment on the configured test issue")
+    change = run.diff[0]
+    original = next((issue for issue in run.snapshot.issues if issue.key == allowed_issue), None)
+    if (original is None or original.assignee_id != change.before or original.points != change.points
+            or change.after == change.before or original.state == "done"
+            or not any(member.account_id == change.after and member.available for member in run.snapshot.members)):
+        raise AuthorizationRejected("The Jira assignment does not match the captured issue and team")
+    return change
+
+
+async def check_jira_assignment(
+    scope: JiraScope, run: ReviewRun, change: AssigneeDiff, grant: ApprovalGrant, email: str, api_token: str,
+    *, dry_run: bool,
+) -> None:
+    write_started = False
+
+    async def check_and_edit(call: JiraReader) -> None:
+        nonlocal write_started
+        try:
+            sprint = await _active_sprint(scope, call)
+        except ValidationError:
+            raise JiraIssueChanged("Jira could not confirm the reviewed active sprint") from None
+        origin = run.snapshot.jira_origin
+        if origin is None or sprint.sprint_id != origin.sprint_id or sprint.name != run.snapshot.sprint_name:
+            raise JiraIssueChanged("The active Jira sprint changed. Capture it again before review.")
+        await verify_issue_freshness(scope, run.snapshot, change.issue_key, call)
+        check_expiry(grant)
+        if dry_run:
+            return
+        write_started = True
+        await call("editJiraIssue", {
+            "cloudId": scope.site, "issueIdOrKey": change.issue_key, "assignee": {"id": change.after},
+        })
+        result = await _read_issue_assignment(scope, change.issue_key, call)
+        if result.assignee is None or result.assignee.account_id != change.after:
+            raise JiraWriteUncertain("Jira returned an unexpected assignee after the edit")
+
+    try:
+        await _read_jira(email, api_token, check_and_edit)
+    except JiraReadError:
+        if write_started:
+            raise JiraWriteUncertain("The Jira assignment outcome is unverified. Check Jira before taking further action.") from None
+        raise

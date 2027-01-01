@@ -26,11 +26,11 @@ HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OP
 HTTP_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 7.5, 10)
 Operation = Literal[
     "plan", "scenario", "readiness", "rank_assignees", "create_review", "revise_review", "reject_review",
-    "approve_review", "fixture_apply",
+    "approve_review", "fixture_apply", "jira_check", "jira_apply",
 ]
 DatabaseOperation = Literal[
     "verify_schema", "readiness", "create_review", "read_review", "read_audit", "revise_review", "reject_review",
-    "approve_review", "read_authorization", "fixture_apply", "read_execution",
+    "approve_review", "read_authorization", "fixture_apply", "read_execution", "claim_jira_apply", "finish_jira_apply",
 ]
 
 
@@ -122,6 +122,9 @@ class Metrics:
 
     def postgres_operation(self, operation: DatabaseOperation) -> AbstractContextManager[None]:
         return _track_outcome(self.dependency_requests, self.dependency_duration, ("postgres", operation), "db_metrics")
+
+    def jira_operation(self, operation: Literal["capture", "check_assignment", "apply_assignment"]) -> AbstractContextManager[None]:
+        return _track_outcome(self.dependency_requests, self.dependency_duration, ("jira", operation), "jira_metrics")
 
 
 class JsonFormatter(logging.Formatter):

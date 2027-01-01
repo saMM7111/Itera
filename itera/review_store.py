@@ -1,8 +1,9 @@
 """PostgreSQL writes for versioned review runs and append-only audit events."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID
 
 import psycopg
@@ -32,6 +33,9 @@ class ReviewNotFound(ValueError):
 
 class ReviewConflict(ValueError):
     pass
+
+
+JiraOutcome = Literal["jira_applied", "jira_apply_refused", "jira_apply_uncertain"]
 
 
 class ReviewStore:
@@ -85,6 +89,13 @@ class ReviewStore:
             if not grants or not grants[0]:
                 raise StoreUnavailable("Review approval tables unavailable")
 
+    def check_jira_schema(self) -> None:
+        with self._connection("verify_schema") as connection:
+            connection.execute("SELECT review_id, version, site, issue_key FROM public.itera_jira_dispatch LIMIT 0")
+            grants = connection.execute("SELECT has_table_privilege('public.itera_jira_dispatch', 'INSERT')").fetchone()
+            if not grants or not grants[0]:
+                raise StoreUnavailable("Jira dispatch table unavailable")
+
     def insert(self, run: ReviewRun) -> None:
         with self._connection("create_review") as connection:
             self._append_version(connection, run, "review_created")
@@ -105,18 +116,24 @@ class ReviewStore:
             current = self._lock_version(connection, review_id, version)
             if current.status == "rejected":
                 return current
-            if current.status == "simulated":
-                raise ReviewConflict("This review already has a recorded execution")
+            if current.status not in {"pending", "approved"}:
+                raise ReviewConflict("This review already has a recorded execution attempt")
             self._append_event(connection, current, "review_rejected", datetime.now(UTC))
             return current.model_copy(update={"status": "rejected"})
 
-    def approve(self, review_id: UUID, version: int) -> ApprovalGrant:
+    def approve(
+        self, review_id: UUID, version: int, verify_jira: Callable[[ReviewRun], object] | None = None,
+    ) -> ApprovalGrant:
         with self._connection("approve_review") as connection:
             current = self._lock_version(connection, review_id, version)
             if current.status not in {"pending", "approved"}:
                 raise ReviewConflict("This review is closed")
-            if current.snapshot.source != "fixture" or not current.diff:
-                raise AuthorizationRejected("Approval requires fixture assignment changes")
+            if not current.diff:
+                raise AuthorizationRejected("Approval requires assignment changes")
+            if current.snapshot.source == "jira":
+                if verify_jira is None:
+                    raise AuthorizationRejected("Jira execution is disabled")
+                verify_jira(current)
             existing = self._authorization(connection, current)
             if existing is not None:
                 check_binding(existing, current)
@@ -130,14 +147,42 @@ class ReviewStore:
             self._append_event(connection, current, "review_approved", datetime.now(UTC))
             return grant
 
-    def authorized_preview(self, grant: ApprovalGrant, snapshot: Snapshot) -> ReviewRun:
+    def authorized_review(self, grant: ApprovalGrant) -> ReviewRun:
         with self._connection("read_authorization") as connection:
             current = self._get(connection, grant.review_id)
             if current is None:
                 raise ReviewNotFound("Review not found")
+            if current.version != grant.version:
+                raise ReviewConflict("Review version changed. Open the latest version.")
             self._verify_authorization(connection, current, grant)
-            verify_fixture(current, snapshot)
             return current
+
+    def claim_jira(self, grant: ApprovalGrant, site: str, issue_key: str) -> None:
+        with self._connection("claim_jira_apply") as connection:
+            current = self._lock_version(connection, grant.review_id, grant.version)
+            self._verify_authorization(connection, current, grant)
+            connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))", (f"{site}/{issue_key}",))
+            blocking = connection.execute(
+                "SELECT 1 FROM public.itera_jira_dispatch AS dispatch WHERE site = %s AND issue_key = %s "
+                "AND NOT EXISTS (SELECT 1 FROM public.itera_review_event AS event "
+                "WHERE event.review_id = dispatch.review_id AND event.version = dispatch.version "
+                "AND event.action IN ('jira_applied', 'jira_apply_refused')) LIMIT 1",
+                (site, issue_key),
+            ).fetchone()
+            if blocking is not None:
+                raise ReviewConflict("A Jira execution for this issue is in progress or unverified")
+            connection.execute(
+                "INSERT INTO public.itera_jira_dispatch (review_id, version, site, issue_key) VALUES (%s, %s, %s, %s)",
+                (grant.review_id, grant.version, site, issue_key),
+            )
+            self._append_event(connection, current, "jira_apply_started", datetime.now(UTC))
+
+    def finish_jira(self, grant: ApprovalGrant, outcome: JiraOutcome) -> None:
+        with self._connection("finish_jira_apply") as connection:
+            current = self._lock_version(connection, grant.review_id, grant.version)
+            if current.status != "applying":
+                raise ReviewConflict("Jira execution is no longer in progress")
+            self._append_event(connection, current, outcome, datetime.now(UTC))
 
     def execute_fixture(self, grant: ApprovalGrant, snapshot: Snapshot) -> Snapshot:
         with self._connection("fixture_apply") as connection:
@@ -201,7 +246,11 @@ class ReviewStore:
         ).fetchone()
         if row is None:
             return None
-        statuses = {"review_rejected": "rejected", "review_approved": "approved", "fixture_applied": "simulated"}
+        statuses = {
+            "review_rejected": "rejected", "review_approved": "approved", "fixture_applied": "simulated",
+            "jira_apply_started": "applying", "jira_applied": "applied", "jira_apply_uncertain": "uncertain",
+            "jira_apply_refused": "refused",
+        }
         return ReviewRun.model_validate({**row[0], "status": statuses.get(row[1], "pending")})
 
     def _append_version(self, connection: psycopg.Connection, run: ReviewRun, action: str) -> None:

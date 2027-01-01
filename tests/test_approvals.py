@@ -1,6 +1,8 @@
 import asyncio
+import json
 import os
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -10,14 +12,17 @@ from itera.api import create_app
 from itera.approvals import ApprovalAuthority, AuthorizationRejected, check_binding, create_grant
 from itera.config import AppConfig, ConfigError
 from itera.fixtures import demo_snapshot
+from itera.jira import JiraReadError
 from itera.planner import plan_weighted
 from itera.review_store import ReviewStore
 from itera.reviews import ReviewRequest, build_review
+from itera.snapshot import Issue, JiraOrigin, Member, Snapshot
 
 
 TOKEN = "synthetic-reviewer-token-for-tests"
 SIGNING_SECRET = "separate-synthetic-approval-secret"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+TEST_JIRA_TICKET = "TEST-1"
 
 
 @pytest.fixture
@@ -38,6 +43,66 @@ def test_execution_configuration_requires_a_separate_signing_secret_and_database
     with pytest.raises(ConfigError, match="approval settings") as error:
         AppConfig.load({"APP_ENV": "local", "ITERA_REVIEW_TOKEN": TOKEN, "ITERA_APPROVAL_SECRET": SIGNING_SECRET})
     assert SIGNING_SECRET not in str(error.value)
+
+
+@pytest.fixture
+def jira_review_config(tmp_path, monkeypatch, postgres_settings):
+    site = f"test-{uuid4().hex}.atlassian.net"
+    member = Member(account_id="test-member", name="Test Member", capacity_points=8, wip_limit=2)
+    path = tmp_path / "scope.json"
+    path.write_text(json.dumps({
+        "site": site, "project_key": "TEST", "board_id": 2, "budget_points": 8,
+        "members": [member.model_dump(mode="json")],
+    }), encoding="utf-8")
+    timestamp = datetime(2026, 12, 28, 9, 30, 6, 210000, tzinfo=UTC)
+    snapshot = Snapshot(source="jira", project_key="TEST", sprint_name="Synthetic sprint",
+                        jira_origin=JiraOrigin(site=site, board_id=2, sprint_id=3),
+                        captured_at=timestamp, budget_points=8, members=(member,), issues=(Issue(
+                            key=TEST_JIRA_TICKET, summary="Synthetic work item", updated_at=timestamp,
+                            points=3, state="todo",
+                        ),))
+    jira = {
+        "calls": [], "owner": None, "updated": timestamp,
+        "write_entered": asyncio.Event(), "write_can_finish": asyncio.Event(),
+    }
+    jira["write_can_finish"].set()
+
+    async def capture(scope, email, token):
+        assert (scope.site, scope.board_id) == (site, 2)
+        return snapshot
+
+    async def read_jira(email, token, operation):
+        async def call(name, args):
+            jira["calls"].append(name)
+            assert args["cloudId"] == site
+            if name == "getJiraBoardSprintData":
+                assert args["boardId"] == 2
+                return {"board": {"location": {"projectKey": "TEST"}},
+                        "resolvedSprint": {"id": 3, "name": "Synthetic sprint", "state": "active"}}
+            assert args["issueIdOrKey"] == TEST_JIRA_TICKET
+            if name == "getJiraIssue":
+                return {"key": TEST_JIRA_TICKET, "fields": {
+                    "project": {"key": "TEST"}, "updated": jira["updated"].isoformat(),
+                    "status": {"statusCategory": {"key": "new"}},
+                    "assignee": {"accountId": jira["owner"]} if jira["owner"] is not None else None,
+                }}
+            assert name == "editJiraIssue"
+            assert args == {"cloudId": site, "issueIdOrKey": TEST_JIRA_TICKET, "assignee": {"id": "test-member"}}
+            jira["write_entered"].set()
+            await jira["write_can_finish"].wait()
+            jira["owner"] = args["assignee"]["id"]
+            if jira.get("lost_response"):
+                raise JiraReadError("Synthetic lost write response")
+            return {"key": TEST_JIRA_TICKET}
+
+        return await operation(call)
+
+    monkeypatch.setattr("itera.api.capture_jira", capture)
+    monkeypatch.setattr("itera.jira._read_jira", read_jira)
+    return {
+        **postgres_settings, "ITERA_JIRA_SCOPE_FILE": str(path), "JIRA_EMAIL": "test@example.invalid",
+        "JIRA_API_TOKEN": "synthetic-token", "ITERA_JIRA_APPLY_ISSUE": TEST_JIRA_TICKET,
+    }, jira
 
 
 def test_signed_grant_matches_the_exact_scope_and_reviewer(monkeypatch):
@@ -143,3 +208,103 @@ async def test_changed_fixture_and_new_review_version_invalidate_authorization(p
         })
         assert revised.status_code == 201 and revised.json()["status"] == "pending"
         assert (await client.post(f"{path}/apply", headers=AUTH, json=payload)).status_code == 409
+
+
+@pytest.mark.anyio
+async def test_jira_dry_run_is_read_only_and_explicit_apply_verifies_the_single_write(jira_review_config):
+    settings, jira = jira_review_config
+    app = create_app(AppConfig.load(settings))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        path, record, authorization = await create_approved_review(client)
+        assert record["diff"][0]["issue_key"] == TEST_JIRA_TICKET
+        payload = {"version": 1, "authorization": authorization}
+        dry_run = await client.post(f"{path}/apply", headers=AUTH, json=payload)
+        assert dry_run.status_code == 200 and dry_run.json()["dry_run"] is True
+        invalid = await client.post(f"{path}/apply", headers=AUTH, json={**payload, "dry_run": "false"})
+        assert invalid.status_code == 422
+        assert jira["calls"] == ["getJiraBoardSprintData", "getJiraIssue"]
+        jira["calls"].clear()
+
+        applied = await client.post(f"{path}/apply", headers=AUTH, json={**payload, "dry_run": False})
+        assert applied.status_code == 200 and applied.json()["status"] == "applied"
+        replay = await client.post(f"{path}/apply", headers=AUTH, json={**payload, "dry_run": False})
+        assert replay.status_code == 409
+        assert jira["calls"] == ["getJiraBoardSprintData", "getJiraIssue", "editJiraIssue", "getJiraIssue"]
+        assert (await client.get(path, headers=AUTH)).json()["status"] == "applied"
+        audit = (await client.get(f"{path}/audit", headers=AUTH)).json()["events"]
+        assert [item["action"] for item in audit] == [
+            "review_created", "review_approved", "jira_apply_started", "jira_applied",
+        ]
+
+
+@pytest.mark.anyio
+async def test_jira_write_is_refused_if_the_ticket_changed_since_capture(jira_review_config):
+    settings, jira = jira_review_config
+    app = create_app(AppConfig.load(settings))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        path, _, authorization = await create_approved_review(client)
+        jira["updated"] += timedelta(milliseconds=1)
+        result = await client.post(f"{path}/apply", headers=AUTH, json={
+            "version": 1, "authorization": authorization, "dry_run": False,
+        })
+        assert result.status_code == 409
+        assert jira["calls"] == ["getJiraBoardSprintData", "getJiraIssue"]
+        assert (await client.get(path, headers=AUTH)).json()["status"] == "refused"
+
+
+@pytest.mark.anyio
+async def test_jira_claim_blocks_other_reviews_and_retains_an_unverified_outcome(jira_review_config):
+    settings, jira = jira_review_config
+    app = create_app(AppConfig.load(settings))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        first, _, first_auth = await create_approved_review(client)
+        second, _, second_auth = await create_approved_review(client)
+        jira["write_can_finish"].clear()
+        jira["lost_response"] = True
+        second_payload = {"version": 1, "authorization": second_auth, "dry_run": False}
+        first_task = asyncio.create_task(client.post(f"{first}/apply", headers=AUTH, json={
+            "version": 1, "authorization": first_auth, "dry_run": False,
+        }))
+        try:
+            await asyncio.wait_for(jira["write_entered"].wait(), timeout=5)
+            overlapping = await client.post(f"{second}/apply", headers=AUTH, json=second_payload)
+            assert overlapping.status_code == 409
+        finally:
+            jira["write_can_finish"].set()
+            first_result = await first_task
+        assert first_result.status_code == 502
+        assert (await client.get(first, headers=AUTH)).json()["status"] == "uncertain"
+        assert (await client.post(f"{second}/apply", headers=AUTH, json=second_payload)).status_code == 409
+
+    restarted = create_app(AppConfig.load(settings))
+    async with restarted.router.lifespan_context(restarted), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=restarted), base_url="http://test",
+    ) as client:
+        assert (await client.get(first, headers=AUTH)).json()["status"] == "uncertain"
+        assert (await client.post(f"{second}/apply", headers=AUTH, json=second_payload)).status_code == 409
+    assert jira["calls"].count("editJiraIssue") == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", [None, "TEST-2"])
+async def test_jira_approval_requires_the_explicitly_configured_issue(jira_review_config, target):
+    settings, jira = jira_review_config
+    if target is None:
+        del settings["ITERA_JIRA_APPLY_ISSUE"]
+    else:
+        settings["ITERA_JIRA_APPLY_ISSUE"] = target
+    app = create_app(AppConfig.load(settings))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        response = await client.post("/api/reviews", headers=AUTH, json={"strategy": "rebalanced"})
+        assert response.status_code == 201
+        review_id = response.json()["review_id"]
+        assert (await client.post(f"/api/reviews/{review_id}/approve", headers=AUTH, json={"version": 1})).status_code == 403
+        assert not jira["calls"]

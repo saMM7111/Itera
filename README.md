@@ -106,7 +106,7 @@ To launch without using the clipboard, set `APP_ENV=local` and `ITERA_REVIEW_TOK
 
 With PostgreSQL configured, **Save review** records the exact proposal and opens a bookmarkable review URL. On an open review, choose **Preview revision** and **Save revision** to create a new version. **Reject review** closes the current version and records a decision. A saved review can export its original diff after a restart. Use **New preview** to start fresh after rejection.
 
-Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthetic sprint on loopback. Plan and scenario previews are computed in memory. Enable PostgreSQL to save review versions and their audit history. The service has no Jira write route.
+Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthetic sprint on loopback by default. Plan and scenario previews are computed in memory. Enable PostgreSQL to save review versions and their audit history. Jira execution requires explicit test-issue configuration.
 
 | Method and path | Input | Result |
 | --- | --- | --- |
@@ -121,8 +121,8 @@ Send `Authorization: Bearer <token>` to `/api/*`. The service serves the synthet
 | `GET /api/reviews/{review_id}/audit` | Review UUID | Audit events in version and sequence order |
 | `POST /api/reviews/{review_id}/revise` | Expected `version` and new `request` | New pending version with its own diff |
 | `POST /api/reviews/{review_id}/reject` | Expected `version` | Rejected version and audit event |
-| `POST /api/reviews/{review_id}/approve` | Expected `version` | Signed authorization for that exact fixture review |
-| `POST /api/reviews/{review_id}/apply` | Expected `version`, `authorization`, and optional `dry_run` | Verified diff by default, or recorded fixture execution when enabled |
+| `POST /api/reviews/{review_id}/approve` | Expected `version` | Signed authorization for that exact review |
+| `POST /api/reviews/{review_id}/apply` | Expected `version`, `authorization`, and optional `dry_run` | Verified diff by default. Explicit execution records a simulation or applies the configured Jira test assignment. |
 | `GET /api/reviews/{review_id}/execution` | Review UUID with optional `?version=1` | Stored fixture result and completion time |
 
 The startup, readiness, and liveness probes are `/health/startup`, `/health/ready`, and `/health/live`. Ready also checks PostgreSQL when configured. `/metrics` exposes Prometheus data. These monitoring routes use no bearer token and are excluded from business HTTP metrics and routine access logs. Business requests emit JSON logs with a request ID and an OpenTelemetry trace ID. The local service has no remote trace exporter.
@@ -160,6 +160,19 @@ Save and inspect a proposal with assignment changes, then choose **Approve revie
 
 Use **Simulate apply** to record the synthetic outcome in PostgreSQL. The **Simulated** status confirms completion. The approval and result appear in the audit history, and the execution endpoint returns the resulting fixture snapshot. Itera keeps the captured sprint as the source for future previews. Approval allows one recorded execution per version. For API callers, `/apply` defaults to verifying the diff. Recording a result requires `"dry_run": false` and the execution flag.
 
+### Verify a Jira test assignment
+
+Use a separate Scrum test project and an issue reserved for testing. Configure the test board and an assignable test user in the same local scope file used by the Jira capture command. Start the service with `ITERA_JIRA_SCOPE_FILE` pointing to that file and inject `JIRA_EMAIL` and `JIRA_API_TOKEN` from your local secret store. The service captures the live sprint at startup. Restart to take a fresh capture. [Atlassian MCP authentication setup](https://support.atlassian.com/atlassian-ai-gateway/docs/configure-authentication-via-api-token/)
+
+For execution, enable saved reviews and signing as above, then set `ITERA_JIRA_APPLY_ISSUE` to the exact synthetic issue key before starting. The token also needs `write:jira:agent-interface` and the ability to assign that issue. A Jira review can authorize one assignment on the designated issue. The approved snapshot binds the site, project, board, and sprint. [Atlassian MCP tool scopes](https://support.atlassian.com/atlassian-ai-gateway/docs/supported-tools/)
+
+1. Save a review in the dashboard or send `{"strategy":"rebalanced"}` to `POST /api/reviews`. Inspect the saved version and its exact diff.
+2. With explicit approval for that assignment, send `{"version":1}` to the review's `/approve` endpoint using its actual version. Keep the returned authorization in memory and use it within five minutes.
+3. Send the version and authorization to `/apply` for a read-only check. To dispatch the approved edit, send the same values with `"dry_run": false`.
+4. Inspect the response and `/audit`. **Applied** means a Jira read confirmed the requested assignee. **Refused** means the attempt stopped before sending an edit. **Uncertain** means the outcome needs investigation. An interrupted attempt may remain **Applying**. These last two states block another dispatch for the same ticket. Use Jira to inspect the actual state and keep the audit history for reconciliation.
+
+The Jira tool exposes a separate read and edit. A human or another integration can change the issue in between. Itera checks the live issue immediately before the edit, changes only the assignee, and reads the result back. The guard serializes Itera attempts sharing the review database. A restoration is a separate change and requires separate approval.
+
 ### Runtime settings
 
 All settings are read at startup and require a restart to change. Non-sensitive values come from the process environment. Inject the bearer token from the local secret store when keeping it across sessions.
@@ -173,6 +186,10 @@ All settings are read at startup and require a restart to change. Non-sensitive 
 | `ITERA_REVIEW_TOKEN` | 32 to 128 URL-safe characters | Required | Secret. Reviewer authentication |
 | `ITERA_APPROVAL_SECRET` | 32 to 128 URL-safe characters, distinct from the reviewer token | Unset | Secret. Signs fixture review authorizations with PostgreSQL configured |
 | `ITERA_FIXTURE_APPLY_ENABLED` | `true` or `false` | `false` | Non-sensitive. Enables recording a simulated result with approval configured |
+| `ITERA_JIRA_SCOPE_FILE` | Path to local Jira scope JSON | Unset | Non-sensitive. Enables captured Jira review mode |
+| `ITERA_JIRA_APPLY_ISSUE` | Exact key of one synthetic issue in the configured project | Unset | Non-sensitive. Enables Jira writes for that test issue with PostgreSQL and signing configured |
+| `JIRA_EMAIL` | Atlassian account email | Required with Jira scope | Account identifier. Atlassian MCP authentication |
+| `JIRA_API_TOKEN` | Scoped Atlassian token | Required with Jira scope | Secret. Atlassian MCP authentication |
 | `ITERA_BUILD_VERSION` | Release identifier up to 40 characters | `dev` | Non-sensitive. Build metric and trace resource |
 | `ITERA_BUILD_COMMIT` | 7 to 40 lowercase hexadecimal characters or `unknown` | `unknown` | Non-sensitive. Build metric |
 | `DB_HOST` | Hostname or IP address | Required when enabling history | Non-sensitive. PostgreSQL client |
@@ -199,4 +216,4 @@ Itera maintainers own these local metrics. The HTTP middleware records method, c
 | `application_dependency_request_duration_seconds` | Histogram in seconds | `dependency`, `operation`, `outcome`. PostgreSQL operation latency |
 | `application_draining` | Gauge 0 or 1 | None. Uvicorn drain state |
 
-Application operations are `plan`, `scenario`, `readiness`, `rank_assignees`, `create_review`, `revise_review`, `reject_review`, `approve_review`, and `fixture_apply`. The `postgres` dependency uses `verify_schema`, `readiness`, `create_review`, `read_review`, `read_audit`, `revise_review`, `reject_review`, `approve_review`, `read_authorization`, `fixture_apply`, and `read_execution`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.
+Application operations are `plan`, `scenario`, `readiness`, `rank_assignees`, `create_review`, `revise_review`, `reject_review`, `approve_review`, `fixture_apply`, `jira_check`, and `jira_apply`. The `postgres` dependency uses `verify_schema`, `readiness`, `create_review`, `read_review`, `read_audit`, `revise_review`, `reject_review`, `approve_review`, `read_authorization`, `fixture_apply`, `read_execution`, `claim_jira_apply`, and `finish_jira_apply`. The `jira` dependency uses `capture`, `check_assignment`, and `apply_assignment`. Outcomes are `success`, `error`, `timeout`, `cancelled`, and `rejected`. The Prometheus client also registers Python runtime, garbage collection, and process collectors where supported by the OS.

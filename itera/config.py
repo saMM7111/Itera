@@ -3,9 +3,13 @@
 import os
 import re
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
+
+from .jira import JiraScope
+from .snapshot import IssueKey
 
 
 class ConfigError(ValueError):
@@ -29,6 +33,36 @@ class DatabaseConfig(BaseModel):
         return password
 
 
+class JiraConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    scope: JiraScope
+    email: Annotated[str, Field(min_length=1, max_length=254)]
+    token: Annotated[SecretStr, Field(min_length=1)]
+    apply_issue: IssueKey | None = None
+
+    @model_validator(mode="after")
+    def validate_issue_scope(self) -> Self:
+        if self.apply_issue is not None and not self.apply_issue.startswith(f"{self.scope.project_key}-"):
+            raise ValueError("ITERA_JIRA_APPLY_ISSUE must belong to the configured project")
+        return self
+
+    @classmethod
+    def load(cls, source: Mapping[str, str]) -> "JiraConfig | None":
+        apply_issue = source.get("ITERA_JIRA_APPLY_ISSUE")
+        scope_file = source.get("ITERA_JIRA_SCOPE_FILE")
+        if not scope_file and apply_issue is None:
+            return None
+        try:
+            if not scope_file:
+                raise ValueError("Jira scope file required")
+            scope = JiraScope.model_validate_json(Path(scope_file).read_bytes())
+            return cls(scope=scope, email=source.get("JIRA_EMAIL", ""), token=source.get("JIRA_API_TOKEN", ""),
+                       apply_issue=apply_issue)
+        except (OSError, ValueError):
+            raise ConfigError("Invalid Jira settings. Check the scope file, Jira credentials, and test issue.") from None
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
@@ -46,6 +80,7 @@ class AppConfig(BaseModel):
         "unknown", alias="ITERA_BUILD_COMMIT",
     )
     database: DatabaseConfig | None = None
+    jira: JiraConfig | None = None
 
     @field_validator("review_token", "approval_secret")
     @classmethod
@@ -60,6 +95,8 @@ class AppConfig(BaseModel):
             raise ValueError("ITERA_APPROVAL_SECRET requires PostgreSQL and a separate secret")
         if self.fixture_apply_enabled and self.approval_secret is None:
             raise ValueError("ITERA_FIXTURE_APPLY_ENABLED requires ITERA_APPROVAL_SECRET")
+        if self.jira is not None and self.jira.apply_issue is not None and self.approval_secret is None:
+            raise ValueError("ITERA_JIRA_APPLY_ISSUE requires ITERA_APPROVAL_SECRET")
         return self
 
     @classmethod
@@ -71,7 +108,7 @@ class AppConfig(BaseModel):
         db_settings = {name: source[name] for name in db_names if name in source}
         try:
             database = DatabaseConfig.model_validate(db_settings) if db_settings else None
-            return cls.model_validate({**settings, "database": database})
+            return cls.model_validate({**settings, "database": database, "jira": JiraConfig.load(source)})
         except ValidationError as error:
             invalid = ", ".join(sorted({
                 str(item["loc"][0]) if item["loc"] else "approval settings" for item in error.errors(include_input=False)

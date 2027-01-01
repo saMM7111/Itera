@@ -37,7 +37,7 @@ class ApprovalGrant(SnapshotRecord):
 
 class ApplyRequest(ReviewDecision):
     authorization: Annotated[SecretStr, Field(min_length=1, max_length=4096)]
-    dry_run: bool = True
+    dry_run: Annotated[bool, Field(strict=True)] = True
 
 
 def _now() -> datetime:

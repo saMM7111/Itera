@@ -38,7 +38,7 @@ class ReviewRun(SnapshotRecord):
     request: ReviewRequest
     proposal: dict[str, JsonValue]
     diff: tuple[AssigneeDiff, ...] | None
-    status: Literal["pending", "approved", "rejected", "simulated"] = "pending"
+    status: Literal["pending", "approved", "rejected", "simulated", "applying", "applied", "uncertain", "refused"] = "pending"
 
 
 class ReviewDecision(SnapshotRecord):

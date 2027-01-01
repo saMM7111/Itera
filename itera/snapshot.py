@@ -8,6 +8,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 
 IssueKey = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")]
+JiraSite = Annotated[str, Field(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net$")]
+ProjectKey = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]*$")]
 Label = Annotated[str, Field(min_length=1, max_length=200)]
 Points = Annotated[Decimal, Field(ge=0, max_digits=7, decimal_places=2)]
 Priority = Literal["urgent", "high", "normal", "low"]
@@ -41,9 +43,16 @@ class Issue(SnapshotRecord):
     assignee_id: Label | None = None
 
 
+class JiraOrigin(SnapshotRecord):
+    site: JiraSite
+    board_id: Annotated[int, Field(gt=0, strict=True)]
+    sprint_id: Annotated[int, Field(gt=0, strict=True)]
+
+
 class Snapshot(SnapshotRecord):
     source: Literal["fixture", "jira"]
-    project_key: Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]*$")]
+    project_key: ProjectKey
+    jira_origin: JiraOrigin | None = Field(None, exclude_if=lambda origin: origin is None)
     sprint_name: Label
     captured_at: AwareDatetime
     budget_points: Points
@@ -52,6 +61,8 @@ class Snapshot(SnapshotRecord):
 
     @model_validator(mode="after")
     def validate_unique_records(self) -> Self:
+        if self.source == "fixture" and self.jira_origin is not None:
+            raise ValueError("Only Jira snapshots can carry a Jira origin")
         if len({member.account_id for member in self.members}) != len(self.members):
             raise ValueError("Team account IDs must be unique")
         if len({issue.key for issue in self.issues}) != len(self.issues):

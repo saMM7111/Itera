@@ -39,3 +39,16 @@ CREATE TABLE public.itera_fixture_execution (
 );
 
 GRANT SELECT, INSERT ON public.itera_review_authorization, public.itera_fixture_execution TO itera_app;
+
+--changeset itera:003-jira-dispatch dbms:postgresql
+CREATE TABLE public.itera_jira_dispatch (
+    review_id uuid NOT NULL,
+    version integer NOT NULL,
+    site text NOT NULL,
+    issue_key text NOT NULL,
+    PRIMARY KEY (review_id, version),
+    FOREIGN KEY (review_id, version) REFERENCES public.itera_review_authorization (review_id, version)
+);
+
+CREATE INDEX itera_jira_dispatch_target ON public.itera_jira_dispatch (site, issue_key);
+GRANT SELECT, INSERT ON public.itera_jira_dispatch TO itera_app;
