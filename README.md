@@ -37,6 +37,8 @@ uv run --locked python -m itera what-if --urgent ITER-21 --cut ITER-15 --budget 
 
 The comparison includes both plans and the changed assumptions. `proposal_changes` compares proposed owners when both plans are feasible and is `null` otherwise. Simulations use a copy of the snapshot and make no Jira calls.
 
+See the [offline planner benchmark](benchmarks/README.md) for the 240-run comparison and reproduction commands.
+
 ## Inspect a sprint
 
 ```sh
